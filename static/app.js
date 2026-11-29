@@ -155,9 +155,43 @@ function switchSubtab(section, targetId, btn) {
   document.getElementById(`sub-${targetId}`).classList.add("active");
 }
 
+async function loadBranding() {
+  try {
+    const res = await api("/api/branding");
+    const box = document.getElementById("brandLogoBox");
+    if (!box) return;
+    if (res.logo_url) {
+      box.style.background = "transparent";
+      box.style.padding = "0";
+      box.innerHTML = `<img src="${escapeHtml(res.logo_url)}" alt="Logo SMK" style="width:48px;height:48px;object-fit:contain;border-radius:10px;background:#fff;padding:2px" />`;
+    } else {
+      box.innerHTML = "SMK";
+    }
+  } catch {
+    // ignore
+  }
+}
+
+async function uploadSchoolLogo(e) {
+  const file = e.target.files[0];
+  if (!file) return;
+  const fd = new FormData();
+  fd.append("logo", file);
+  try {
+    await api("/api/branding/logo", { method: "POST", body: fd });
+    showToast("Logo sekolah berhasil diperbarui!");
+    loadBranding();
+  } catch (err) {
+    showToast(err.message, true);
+  } finally {
+    e.target.value = "";
+  }
+}
+
 // --- DASHBOARD & INFO PENTING ---
 async function loadAnnouncements() {
   const rows = await api("/api/announcements");
+  state.announcements = rows;
   const container = document.getElementById("announcementsList");
   if (!rows.length) {
     container.innerHTML = `<p class="muted">Belum ada info penting saat ini.</p>`;
@@ -167,6 +201,12 @@ async function loadAnnouncements() {
     .map((a) => {
       const badgeCls =
         a.priority === "Penting" ? "badge-red" : a.priority === "Peringatan" ? "badge-amber" : "badge-blue";
+      let mediaHtml = "";
+      if (a.media_path && a.media_type === "image") {
+        mediaHtml = `<div style="margin-top:8px"><img src="${escapeHtml(a.media_path)}" alt="${escapeHtml(a.title)}" style="max-width:100%;max-height:320px;border-radius:8px;border:1px solid var(--border)" /></div>`;
+      } else if (a.media_path && a.media_type === "video") {
+        mediaHtml = `<div style="margin-top:8px"><video src="${escapeHtml(a.media_path)}" controls style="max-width:100%;max-height:340px;border-radius:8px;background:#000"></video></div>`;
+      }
       return `
         <div class="upcoming-row" style="align-items:flex-start">
           <div style="flex:1">
@@ -175,10 +215,11 @@ async function loadAnnouncements() {
               <span class="badge">${formatDateTime(a.updated_at)}</span>
             </div>
             <strong>${escapeHtml(a.title)}</strong>
-            <p class="muted" style="margin-top:4px">${escapeHtml(a.content)}</p>
+            <p class="muted" style="margin-top:4px;white-space:pre-line">${escapeHtml(a.content)}</p>
+            ${mediaHtml}
           </div>
           <div class="btn-group admin-only ${state.isAdmin ? "" : "hidden"}">
-            <button class="btn btn-sm btn-outline" onclick='openAnnouncementModal(${JSON.stringify(a)})'>Edit</button>
+            <button class="btn btn-sm btn-outline" onclick="openAnnouncementModalById(${a.id})">Edit</button>
             <button class="btn btn-sm btn-red" onclick="deleteAnnouncement(${a.id})">Hapus</button>
           </div>
         </div>
@@ -187,37 +228,38 @@ async function loadAnnouncements() {
     .join("");
 }
 
+function openAnnouncementModalById(id) {
+  const ann = (state.announcements || []).find((a) => a.id === id);
+  if (ann) openAnnouncementModal(ann);
+}
+
 function openAnnouncementModal(ann = null) {
   document.getElementById("annId").value = ann ? ann.id : "";
   document.getElementById("announcementModalTitle").textContent = ann ? "Edit Info Penting" : "Tambah Info Penting";
   document.getElementById("annTitle").value = ann ? ann.title : "";
   document.getElementById("annPriority").value = ann ? ann.priority : "Penting";
   document.getElementById("annContent").value = ann ? ann.content : "";
+  const mediaInput = document.getElementById("annMedia");
+  if (mediaInput) mediaInput.value = "";
   openModal("announcementModal");
 }
 
 async function submitAnnouncement(e) {
   e.preventDefault();
   const id = document.getElementById("annId").value;
-  const payload = {
-    title: document.getElementById("annTitle").value,
-    priority: document.getElementById("annPriority").value,
-    content: document.getElementById("annContent").value,
-  };
+  const fd = new FormData();
+  fd.append("title", document.getElementById("annTitle").value);
+  fd.append("priority", document.getElementById("annPriority").value);
+  fd.append("content", document.getElementById("annContent").value);
+  const mediaFile = document.getElementById("annMedia")?.files[0];
+  if (mediaFile) fd.append("media", mediaFile);
+
   try {
     if (id) {
-      await api(`/api/announcements/${id}`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      });
+      await api(`/api/announcements/${id}`, { method: "PUT", body: fd });
       showToast("Info penting diperbarui.");
     } else {
-      await api("/api/announcements", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      });
+      await api("/api/announcements", { method: "POST", body: fd });
       showToast("Info penting diterbitkan.");
     }
     closeModal("announcementModal");
@@ -2147,5 +2189,6 @@ document.addEventListener("DOMContentLoaded", async () => {
   setInterval(updateClock, 30000);
 
   await checkAuth();
+  await loadBranding();
   await loadDashboard();
 });

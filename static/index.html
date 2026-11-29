@@ -3,20 +3,24 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Bengkel Sekolah — SMK INDUSTRI NASIONAL 1</title>
+  <title>SMK INDUSTRI NASIONAL 1 — Sistem Informasi &amp; Manajemen Pembelajaran TBSM</title>
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
   <header class="topbar">
     <div class="container topbar-inner">
       <div class="brand">
-        <div class="brand-badge">SMK</div>
+        <div id="brandLogoBox" class="brand-badge">SMK</div>
         <div>
           <h1>SMK INDUSTRI NASIONAL 1</h1>
-          <p>Sistem Informasi &amp; Manajemen Bengkel Sekolah</p>
+          <p>Sistem Informasi &amp; Manajemen Pembelajaran TBSM</p>
         </div>
       </div>
       <div class="topbar-actions">
+        <label class="btn btn-sm btn-outline admin-only hidden" style="cursor:pointer;margin:0">
+          Ganti Logo
+          <input type="file" id="logoUploadInput" accept="image/*" class="hidden" onchange="uploadSchoolLogo(event)" />
+        </label>
         <span id="roleBadge" class="role-pill role-public">Mode Siswa / Publik</span>
         <button id="btnLoginModal" class="btn btn-amber">Login Admin</button>
         <button id="btnLogout" class="btn btn-outline hidden">Keluar Admin</button>
@@ -49,11 +53,17 @@
         <span id="serverClock" class="clock-chip"></span>
       </div>
 
+      <div class="card mb-12" style="background:linear-gradient(135deg, #0b162c, #1e3a6d);color:#fff;border:none;border-left:4px solid var(--amber-500)">
+        <p style="font-size:15.5px;font-style:italic;font-weight:500;line-height:1.6;margin:0">
+          &ldquo;Sekolah tidak mengajarkanmu mengendalikan arah angin, tapi mengajarkanmu mengendalikan layar dengan bijaksana.&rdquo;
+        </p>
+      </div>
+
       <div class="card mb-12" style="border-left: 4px solid var(--amber-500);">
         <div class="card-header">
           <div>
-            <h3>Info Penting Bengkel</h3>
-            <p class="muted" style="font-size:12.5px">Pengumuman resmi bengkel untuk seluruh siswa tanpa perlu login.</p>
+            <h3>Info Penting</h3>
+            <p class="muted" style="font-size:12.5px">Pengumuman resmi (teks, gambar, &amp; video) untuk seluruh siswa tanpa perlu login.</p>
           </div>
           <button class="btn btn-sm btn-amber admin-only hidden" onclick="openAnnouncementModal()">+ Tambah Info Penting</button>
         </div>
@@ -907,6 +917,10 @@
         <div class="form-group">
           <label>Isi Pengumuman *</label>
           <textarea id="annContent" rows="4" required placeholder="Tulis informasi yang dapat dilihat seluruh siswa..."></textarea>
+        </div>
+        <div class="form-group">
+          <label>Upload Gambar atau Video (Opsional)</label>
+          <input type="file" id="annMedia" accept="image/*,video/*" />
         </div>
         <div class="modal-actions">
           <button type="button" class="btn btn-outline" onclick="closeModal('announcementModal')">Batal</button>
