@@ -449,6 +449,8 @@ class BengkelHandler(BaseHTTPRequestHandler):
             return self.handle_list_documents(query)
         if path == "/api/assignments":
             return self.handle_list_assignments()
+        if path == "/api/assignments/template":
+            return self.handle_download_template(query)
         if path == "/api/submissions":
             return self.handle_list_submissions(query)
 
@@ -495,6 +497,10 @@ class BengkelHandler(BaseHTTPRequestHandler):
                 if not self.require_admin():
                     return
                 return self.handle_create_assignment()
+            if path == "/api/submissions/bulk-delete":
+                if not self.require_admin():
+                    return
+                return self.handle_bulk_delete_submissions()
             if path == "/api/submissions":
                 return self.handle_create_submission()
 
@@ -910,6 +916,10 @@ class BengkelHandler(BaseHTTPRequestHandler):
             parsed_q = []
         if task_type in ("mcq", "essay") and not parsed_q:
             raise ValueError("Tambahkan minimal 1 pertanyaan untuk tugas Pilihan Ganda atau Essay.")
+        if task_type == "mcq" and len(parsed_q) > 40:
+            raise ValueError("Maksimal 40 butir soal untuk Pilihan Ganda.")
+        if task_type == "essay" and len(parsed_q) > 10:
+            raise ValueError("Maksimal 10 butir soal untuk Essay.")
 
         if not title or not subject or not class_name or not due_date:
             raise ValueError("Judul tugas, mata pelajaran, kelas, dan waktu jatuh tempo wajib diisi.")
@@ -1115,6 +1125,177 @@ class BengkelHandler(BaseHTTPRequestHandler):
         if not questions:
             raise ValueError("Tidak ada soal yang terbaca dari file. Periksa format soal pada file Anda.")
         self.send_json(200, {"questions": questions, "count": len(questions)})
+
+    def build_docx_bytes(self, lines: list[str]) -> bytes:
+        from xml.sax.saxutils import escape as xml_esc
+        paras = "".join(
+            f"<w:p><w:r><w:t>{xml_esc(line)}</w:t></w:r></w:p>" for line in lines
+        )
+        doc_xml = (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            f"<w:body>{paras}</w:body></w:document>"
+        )
+        content_types = (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+            '<Default Extension="xml" ContentType="application/xml"/>'
+            '<Override PartName="/word/document.xml" '
+            'ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
+            "</Types>"
+        )
+        rels = (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" '
+            'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" '
+            'Target="word/document.xml"/>'
+            "</Relationships>"
+        )
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("[Content_Types].xml", content_types)
+            zf.writestr("_rels/.rels", rels)
+            zf.writestr("word/document.xml", doc_xml)
+        return buf.getvalue()
+
+    def build_xlsx_bytes(self, rows: list[list[str]]) -> bytes:
+        from xml.sax.saxutils import escape as xml_esc
+        def col_letter(idx: int) -> str:
+            res = ""
+            n = idx + 1
+            while n > 0:
+                n, rem = divmod(n - 1, 26)
+                res = chr(65 + rem) + res
+            return res
+
+        sheet_rows = []
+        for r_idx, row in enumerate(rows, start=1):
+            cells = []
+            for c_idx, val in enumerate(row):
+                ref = f"{col_letter(c_idx)}{r_idx}"
+                cells.append(f'<c r="{ref}" t="inlineStr"><is><t>{xml_esc(str(val))}</t></is></c>')
+            sheet_rows.append(f'<row r="{r_idx}">{"".join(cells)}</row>')
+
+        sheet_xml = (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+            f'<sheetData>{"".join(sheet_rows)}</sheetData></worksheet>'
+        )
+        workbook_xml = (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+            'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+            '<sheets><sheet name="Soal" sheetId="1" r:id="rId1"/></sheets></workbook>'
+        )
+        wb_rels = (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" '
+            'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" '
+            'Target="worksheets/sheet1.xml"/></Relationships>'
+        )
+        root_rels = (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" '
+            'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" '
+            'Target="xl/workbook.xml"/></Relationships>'
+        )
+        content_types = (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+            '<Default Extension="xml" ContentType="application/xml"/>'
+            '<Override PartName="/xl/workbook.xml" '
+            'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+            '<Override PartName="/xl/worksheets/sheet1.xml" '
+            'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+            "</Types>"
+        )
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("[Content_Types].xml", content_types)
+            zf.writestr("_rels/.rels", root_rels)
+            zf.writestr("xl/workbook.xml", workbook_xml)
+            zf.writestr("xl/_rels/workbook.xml.rels", wb_rels)
+            zf.writestr("xl/worksheets/sheet1.xml", sheet_xml)
+        return buf.getvalue()
+
+    def handle_download_template(self, query: dict) -> None:
+        task_type = (query.get("type", ["mcq"])[0] or "mcq").strip()
+        fmt = (query.get("format", ["xlsx"])[0] or "xlsx").strip().lower()
+        if task_type not in ("mcq", "essay"):
+            task_type = "mcq"
+
+        if fmt == "docx":
+            if task_type == "mcq":
+                lines = [
+                    "1. Apa fungsi utama busi pada sepeda motor?",
+                    "A. Memercikkan bunga api di ruang bakar",
+                    "B. Menyaring bahan bakar",
+                    "C. Mendinginkan oli mesin",
+                    "D. Mengatur putaran roda",
+                    "Kunci: A",
+                    "",
+                    "2. Alat yang digunakan untuk mengukur tegangan aki adalah...",
+                    "A. Jangka sorong",
+                    "B. Multimeter",
+                    "C. Kunci torsi",
+                    "D. Feeler gauge",
+                    "Kunci: B",
+                ]
+                fname = "Template_Soal_PG_SMK.docx"
+            else:
+                lines = [
+                    "1. Jelaskan fungsi oli mesin pada sepeda motor!",
+                    "Kunci: Melumasi komponen mesin yang bergerak dan membantu mendinginkan mesin",
+                    "",
+                    "2. Sebutkan 3 alat ukur yang sering digunakan di bengkel TBSM!",
+                    "Kunci: Jangka sorong, mikrometer, multimeter",
+                ]
+                fname = "Template_Soal_Essay_SMK.docx"
+            data = self.build_docx_bytes(lines)
+            mime = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        else:
+            if task_type == "mcq":
+                rows = [
+                    ["No", "Pertanyaan", "A", "B", "C", "D", "Kunci"],
+                    ["1", "Apa fungsi utama busi pada sepeda motor?", "Memercikkan bunga api", "Menyaring bensin", "Mendinginkan oli", "Mengatur rem", "A"],
+                    ["2", "Alat untuk mengukur tegangan aki adalah...", "Jangka sorong", "Multimeter", "Kunci torsi", "Feeler gauge", "B"],
+                ]
+                fname = "Template_Soal_PG_SMK.xlsx"
+            else:
+                rows = [
+                    ["No", "Pertanyaan", "Kunci Jawaban"],
+                    ["1", "Jelaskan fungsi oli mesin pada sepeda motor!", "Melumasi komponen mesin dan membantu mendinginkan mesin"],
+                    ["2", "Sebutkan 3 alat ukur di bengkel TBSM!", "Jangka sorong, mikrometer, multimeter"],
+                ]
+                fname = "Template_Soal_Essay_SMK.xlsx"
+            data = self.build_xlsx_bytes(rows)
+            mime = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+        self.send_response(200)
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Disposition", f'attachment; filename="{fname}"')
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def handle_bulk_delete_submissions(self) -> None:
+        data = self.parse_json_body()
+        ids = [int(x) for x in (data.get("ids") or []) if str(x).isdigit()]
+        if not ids:
+            raise ValueError("Pilih minimal satu tugas siswa untuk dihapus.")
+        placeholders = ",".join("?" for _ in ids)
+        with get_db() as conn:
+            rows = conn.execute(f"SELECT file_path FROM submissions WHERE id IN ({placeholders})", ids).fetchall()
+            for r in rows:
+                if r["file_path"]:
+                    self.remove_upload_file(r["file_path"])
+            conn.execute(f"DELETE FROM submissions WHERE id IN ({placeholders})", ids)
+        self.send_json(200, {"ok": True, "deleted": len(ids)})
 
     def handle_update_assignment(self, task_id: int) -> None:
         data = self.parse_json_body()
