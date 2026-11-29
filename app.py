@@ -898,6 +898,8 @@ class BengkelHandler(BaseHTTPRequestHandler):
     def handle_list_documents(self, query: dict) -> None:
         q = (query.get("q", [""])[0] or "").strip()
         cat = (query.get("category", [""])[0] or "").strip()
+        if not self.get_current_admin() and cat != "Bahan Ajar":
+            return self.send_json(401, {"error": "Dokumen administrasi hanya dapat diakses oleh Admin."})
         sql = "SELECT * FROM documents WHERE 1=1"
         params: list = []
         if q:
@@ -2137,6 +2139,12 @@ class BengkelHandler(BaseHTTPRequestHandler):
             "berbagai macam", "dengan kata lain", "seiring dengan", "di sisi lain",
             "tidak hanya", "melainkan juga", "meningkatkan efisiensi", "menjaga performa",
             "berikut adalah", "komponen utama", "secara menyeluruh", "hal ini dikarenakan",
+            "terdiri dari", "digunakan untuk", "berfungsi mengukur", "memadukan", "serbaguna",
+            "sangat praktis", "bergantung pada", "prinsip kerjanya", "memanfaatkan",
+            "bekerja sebagai", "mendeteksi", "menyediakan", "mencapai", "sekaligus",
+            "berbeda dengan", "contoh perhitungan", "fungsi dan bagian utama",
+            "tingkat ketelitian", "sumber rujukan", "perbandingan ringkas",
+            "umum dipakai", "menjadi pilihan utama", "maka hasil", "memiliki tiga fungsi",
             "in conclusion", "furthermore", "moreover", "it is important to note",
         ]
         ai_starters = (
