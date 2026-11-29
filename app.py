@@ -223,6 +223,7 @@ def init_db() -> None:
             "ALTER TABLE assignments ADD COLUMN questions_json TEXT NOT NULL DEFAULT '[]'",
             "ALTER TABLE submissions ADD COLUMN answers_json TEXT NOT NULL DEFAULT '[]'",
             "ALTER TABLE submissions ADD COLUMN grading_status TEXT NOT NULL DEFAULT 'manual'",
+            "ALTER TABLE submissions ADD COLUMN grading_detail_json TEXT NOT NULL DEFAULT '[]'",
         ]:
             try:
                 conn.execute(alter_sql)
@@ -971,7 +972,8 @@ class BengkelHandler(BaseHTTPRequestHandler):
             return self.send_json(401, {"error": "Login Admin diperlukan untuk melihat seluruh pengumpulan tugas."})
 
         sql = """
-            SELECT s.*, a.title AS assignment_title, a.due_date AS assignment_due_date
+            SELECT s.*, a.title AS assignment_title, a.subject AS assignment_subject,
+                   a.due_date AS assignment_due_date, a.task_type, a.grading_mode
             FROM submissions s
             JOIN assignments a ON a.id = s.assignment_id
             WHERE 1=1
@@ -1017,7 +1019,7 @@ class BengkelHandler(BaseHTTPRequestHandler):
                 conn.execute("DELETE FROM settings WHERE key = 'gemini_api_key'")
         self.send_json(200, {"ok": True, "configured": bool(api_key)})
 
-    def grade_essay_with_gemini(self, api_key: str, questions: list, answers: list) -> tuple[int, str] | None:
+    def grade_essay_with_gemini(self, api_key: str, questions: list, answers: list) -> tuple[int, str, list] | None:
         items_text = []
         for idx, q in enumerate(questions):
             q_text = q.get("question", "")
@@ -1029,7 +1031,9 @@ class BengkelHandler(BaseHTTPRequestHandler):
         prompt = (
             "Anda adalah guru bengkel TBSM SMK INDUSTRI NASIONAL 1. "
             "Nilai ketepatan jawaban siswa dibanding soal dan kunci/indikator jawaban benar pada skala 0-100. "
-            "Balas HANYA JSON valid dengan format: {\"score\": <angka 0-100>, \"feedback\": \"<komentar singkat max 2 kalimat dalam Bahasa Indonesia>\"}.\n\n"
+            "Balas HANYA JSON valid dengan format: "
+            "{\"score\": <angka 0-100>, \"feedback\": \"<komentar singkat max 2 kalimat>\", "
+            "\"details\": [{\"no\": 1, \"score\": <0-100>, \"reason\": \"<alasan kenapa mendapat nilai tersebut>\"}]}.\n\n"
             + "\n\n".join(items_text)
         )
         url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={urllib.parse.quote(api_key)}"
@@ -1047,36 +1051,63 @@ class BengkelHandler(BaseHTTPRequestHandler):
             parsed = json.loads(text)
             score = max(0, min(100, int(round(float(parsed["score"])))))
             feedback = str(parsed.get("feedback") or "Dinilai otomatis oleh AI Gemini.").strip()
-            return score, f"Koreksi Otomatis AI: {feedback}"
+            raw_details = parsed.get("details") if isinstance(parsed.get("details"), list) else []
+            details = []
+            for idx, q in enumerate(questions):
+                d = raw_details[idx] if idx < len(raw_details) and isinstance(raw_details[idx], dict) else {}
+                details.append({
+                    "no": idx + 1,
+                    "question": q.get("question", ""),
+                    "student_answer": answers[idx] if idx < len(answers) else "",
+                    "score": int(round(float(d.get("score", score)))),
+                    "reason": str(d.get("reason") or feedback),
+                })
+            return score, f"Koreksi Otomatis AI: {feedback}", details
         except Exception:
             return None
 
-    def grade_essay_rubric(self, questions: list, answers: list) -> tuple[int, str]:
+    def grade_essay_rubric(self, questions: list, answers: list) -> tuple[int, str, list]:
         if not questions:
-            return 0, "Tidak ada soal essay."
+            return 0, "Tidak ada soal essay.", []
         scores = []
+        details = []
         for idx, q in enumerate(questions):
             key_text = (q.get("answer_key") or "").lower().strip()
-            ans_text = (answers[idx] if idx < len(answers) else "").lower().strip()
+            raw_ans = (answers[idx] if idx < len(answers) else "").strip()
+            ans_text = raw_ans.lower()
             if not ans_text:
-                scores.append(0.0)
-                continue
-            if not key_text:
-                # If teacher didn't provide key, give completion credit for non-trivial answer
-                scores.append(80.0 if len(ans_text.split()) >= 5 else 50.0)
-                continue
-            key_words = {w for w in re.findall(r"[a-z0-9]{3,}", key_text)}
-            ans_words = {w for w in re.findall(r"[a-z0-9]{3,}", ans_text)}
-            keyword_ratio = (len(key_words & ans_words) / len(key_words)) if key_words else 0.0
-            seq_ratio = difflib.SequenceMatcher(None, key_text, ans_text).ratio()
-            combined = min(1.0, (0.7 * keyword_ratio) + (0.3 * seq_ratio))
-            scores.append(combined * 100.0)
+                q_score = 0
+                reason = "Jawaban kosong (0%)."
+            elif not key_text:
+                q_score = 80 if len(ans_text.split()) >= 5 else 50
+                reason = f"Dinilai dari kelengkapan jawaban ({len(ans_text.split())} kata)."
+            else:
+                key_words = {w for w in re.findall(r"[a-z0-9]{3,}", key_text)}
+                ans_words = {w for w in re.findall(r"[a-z0-9]{3,}", ans_text)}
+                matched = sorted(key_words & ans_words)
+                keyword_ratio = (len(matched) / len(key_words)) if key_words else 0.0
+                seq_ratio = difflib.SequenceMatcher(None, key_text, ans_text).ratio()
+                combined = min(1.0, (0.7 * keyword_ratio) + (0.3 * seq_ratio))
+                q_score = int(round(combined * 100.0))
+                reason = (
+                    f"Kata kunci terpenuhi: {len(matched)} dari {len(key_words)} "
+                    f"({', '.join(matched[:6]) if matched else 'tidak ada yang cocok'}). "
+                    f"Kemiripan kalimat: {int(round(seq_ratio * 100))}%."
+                )
+            scores.append(float(q_score))
+            details.append({
+                "no": idx + 1,
+                "question": q.get("question", ""),
+                "student_answer": raw_ans,
+                "score": q_score,
+                "reason": reason,
+            })
         final_score = int(round(sum(scores) / len(scores)))
-        return final_score, "Koreksi Otomatis (Rubrik Kesesuaian Kunci Jawaban)."
+        return final_score, "Koreksi Otomatis (Rubrik Kesesuaian Kunci Jawaban).", details
 
-    def auto_grade_submission(self, conn: sqlite3.Connection, task: sqlite3.Row, answers: list) -> tuple[int | None, str, str]:
+    def auto_grade_submission(self, conn: sqlite3.Connection, task: sqlite3.Row, answers: list) -> tuple[int | None, str, str, list]:
         if task["grading_mode"] != "auto":
-            return None, "", "pending_manual"
+            return None, "", "pending_manual", []
         try:
             questions = json.loads(task["questions_json"] or "[]")
         except json.JSONDecodeError:
@@ -1084,23 +1115,36 @@ class BengkelHandler(BaseHTTPRequestHandler):
 
         if task["task_type"] == "mcq" and questions:
             correct_count = 0
+            details = []
+            max_pts = round(100 / len(questions), 1)
             for idx, q in enumerate(questions):
                 ans = str(answers[idx] if idx < len(answers) else "").strip().upper()
-                if ans and ans == str(q.get("correct") or "").strip().upper():
+                correct = str(q.get("correct") or "").strip().upper()
+                is_ok = bool(ans and ans == correct)
+                if is_ok:
                     correct_count += 1
+                details.append({
+                    "no": idx + 1,
+                    "question": q.get("question", ""),
+                    "student_answer": ans or "-",
+                    "correct_answer": correct,
+                    "is_correct": is_ok,
+                    "score": 100 if is_ok else 0,
+                    "reason": f"Benar (+{max_pts} poin)." if is_ok else f"Salah (memilih {ans or '-'}, seharusnya {correct}).",
+                })
             score = int(round((correct_count / len(questions)) * 100))
-            return score, f"Koreksi Otomatis PG: {correct_count} dari {len(questions)} soal benar.", "auto_graded"
+            return score, f"Koreksi Otomatis PG: {correct_count} dari {len(questions)} soal benar.", "auto_graded", details
 
         if task["task_type"] == "essay" and questions:
             api_key = self.get_gemini_api_key(conn)
             if api_key:
                 ai_res = self.grade_essay_with_gemini(api_key, questions, answers)
                 if ai_res is not None:
-                    return ai_res[0], ai_res[1], "auto_graded"
-            sc, fb = self.grade_essay_rubric(questions, answers)
-            return sc, fb, "auto_graded"
+                    return ai_res[0], ai_res[1], "auto_graded", ai_res[2]
+            sc, fb, details = self.grade_essay_rubric(questions, answers)
+            return sc, fb, "auto_graded", details
 
-        return None, "", "pending_manual"
+        return None, "", "pending_manual", []
 
     def handle_create_submission(self) -> None:
         fields, files = self.parse_multipart()
@@ -1149,16 +1193,16 @@ class BengkelHandler(BaseHTTPRequestHandler):
                 else:
                     sub_type = "gform"
 
-            score, feedback, grading_status = self.auto_grade_submission(conn, task, answers)
+            score, feedback, grading_status, grading_details = self.auto_grade_submission(conn, task, answers)
 
             cur = conn.execute(
                 """
                 INSERT INTO submissions (
                     assignment_id, student_name, student_nis, student_class,
                     submission_type, file_path, file_name, gdrive_url, gform_confirmed,
-                    notes, answers_json, submitted_at, is_late, score, feedback, grading_status
+                    notes, answers_json, submitted_at, is_late, score, feedback, grading_status, grading_detail_json
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     assignment_id,
@@ -1177,6 +1221,7 @@ class BengkelHandler(BaseHTTPRequestHandler):
                     score,
                     feedback,
                     grading_status,
+                    json.dumps(grading_details, ensure_ascii=False),
                 ),
             )
             row = conn.execute("SELECT * FROM submissions WHERE id = ?", (cur.lastrowid,)).fetchone()
