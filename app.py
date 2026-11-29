@@ -28,6 +28,8 @@ DOCS_UPLOAD_DIR = UPLOAD_DIR / "documents"
 TASKS_UPLOAD_DIR = UPLOAD_DIR / "assignments"
 SUBMISSIONS_UPLOAD_DIR = UPLOAD_DIR / "submissions"
 SIDANG_UPLOAD_DIR = UPLOAD_DIR / "sidang"
+ANNOUNCEMENTS_UPLOAD_DIR = UPLOAD_DIR / "announcements"
+BRANDING_UPLOAD_DIR = UPLOAD_DIR / "branding"
 STATIC_DIR = BASE_DIR / "static"
 DB_PATH = DATA_DIR / "bengkel.db"
 
@@ -55,6 +57,8 @@ def ensure_dirs() -> None:
         TASKS_UPLOAD_DIR,
         SUBMISSIONS_UPLOAD_DIR,
         SIDANG_UPLOAD_DIR,
+        ANNOUNCEMENTS_UPLOAD_DIR,
+        BRANDING_UPLOAD_DIR,
         STATIC_DIR,
     ]:
         d.mkdir(parents=True, exist_ok=True)
@@ -262,6 +266,9 @@ def init_db() -> None:
             "ALTER TABLE submissions ADD COLUMN answers_json TEXT NOT NULL DEFAULT '[]'",
             "ALTER TABLE submissions ADD COLUMN grading_status TEXT NOT NULL DEFAULT 'manual'",
             "ALTER TABLE submissions ADD COLUMN grading_detail_json TEXT NOT NULL DEFAULT '[]'",
+            "ALTER TABLE announcements ADD COLUMN media_path TEXT",
+            "ALTER TABLE announcements ADD COLUMN media_name TEXT",
+            "ALTER TABLE announcements ADD COLUMN media_type TEXT NOT NULL DEFAULT ''",
         ]:
             try:
                 conn.execute(alter_sql)
@@ -470,6 +477,8 @@ class BengkelHandler(BaseHTTPRequestHandler):
 
         if path == "/api/dashboard":
             return self.handle_dashboard()
+        if path == "/api/branding":
+            return self.handle_get_branding()
 
         if path == "/api/announcements":
             return self.handle_list_announcements()
@@ -509,6 +518,10 @@ class BengkelHandler(BaseHTTPRequestHandler):
                 if not self.require_admin():
                     return
                 return self.handle_save_ai_setting()
+            if path == "/api/branding/logo":
+                if not self.require_admin():
+                    return
+                return self.handle_upload_logo()
             if path == "/api/announcements":
                 if not self.require_admin():
                     return
@@ -1882,42 +1895,88 @@ class BengkelHandler(BaseHTTPRequestHandler):
             row = conn.execute("SELECT * FROM submissions WHERE id = ?", (sub_id,)).fetchone()
         self.send_json(200, dict(row))
 
+    def detect_media_type(self, filename: str) -> str:
+        ext = Path(filename or "").suffix.lower()
+        if ext in (".mp4", ".webm", ".mov", ".m4v", ".ogg"):
+            return "video"
+        if ext in (".jpg", ".jpeg", ".png", ".gif", ".webp", ".svg"):
+            return "image"
+        return ""
+
+    def handle_get_branding(self) -> None:
+        with get_db() as conn:
+            row = conn.execute("SELECT value FROM settings WHERE key = 'school_logo_url'").fetchone()
+        self.send_json(200, {"logo_url": row["value"] if row else ""})
+
+    def handle_upload_logo(self) -> None:
+        _, files = self.parse_multipart()
+        file_info = files.get("logo") or files.get("file")
+        if not file_info or not file_info.get("content"):
+            raise ValueError("Pilih file gambar logo terlebih dahulu.")
+        if self.detect_media_type(file_info.get("filename", "")) != "image":
+            raise ValueError("Logo harus berupa file gambar (.png, .jpg, .webp, .svg).")
+        logo_path, _ = save_uploaded_file(file_info, BRANDING_UPLOAD_DIR)
+        with get_db() as conn:
+            old = conn.execute("SELECT value FROM settings WHERE key = 'school_logo_url'").fetchone()
+            if old and old["value"]:
+                self.remove_upload_file(old["value"])
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES ('school_logo_url', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (logo_path,),
+            )
+        self.send_json(200, {"ok": True, "logo_url": logo_path})
+
     def handle_list_announcements(self) -> None:
         with get_db() as conn:
             rows = conn.execute("SELECT * FROM announcements ORDER BY id DESC").fetchall()
         self.send_json(200, [dict(r) for r in rows])
 
     def handle_create_announcement(self) -> None:
-        data = self.parse_json_body()
-        title = (data.get("title") or "").strip()
-        content = (data.get("content") or "").strip()
-        priority = (data.get("priority") or "Penting").strip()
+        fields, files = self.parse_multipart()
+        title = (fields.get("title") or "").strip()
+        content = (fields.get("content") or "").strip()
+        priority = (fields.get("priority") or "Penting").strip()
         if not title or not content:
             raise ValueError("Judul dan isi info penting wajib diisi.")
+        media_info = files.get("media") or files.get("file")
+        media_path, media_name = save_uploaded_file(media_info, ANNOUNCEMENTS_UPLOAD_DIR)
+        media_type = self.detect_media_type(media_name or "") if media_path else ""
         admin = self.get_current_admin()
         updated_by = admin["full_name"] if admin else "Admin Bengkel"
         with get_db() as conn:
             cur = conn.execute(
-                "INSERT INTO announcements (title, content, priority, updated_by, updated_at) VALUES (?, ?, ?, ?, ?)",
-                (title, content, priority, updated_by, now_iso()),
+                "INSERT INTO announcements (title, content, priority, media_path, media_name, media_type, updated_by, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (title, content, priority, media_path, media_name, media_type, updated_by, now_iso()),
             )
             row = conn.execute("SELECT * FROM announcements WHERE id = ?", (cur.lastrowid,)).fetchone()
         self.send_json(201, dict(row))
 
     def handle_update_announcement(self, ann_id: int) -> None:
-        data = self.parse_json_body()
+        fields, files = self.parse_multipart()
         admin = self.get_current_admin()
         updated_by = admin["full_name"] if admin else "Admin Bengkel"
         with get_db() as conn:
             existing = conn.execute("SELECT * FROM announcements WHERE id = ?", (ann_id,)).fetchone()
             if not existing:
                 return self.send_json(404, {"error": "Info penting tidak ditemukan."})
+            media_path = existing["media_path"]
+            media_name = existing["media_name"]
+            media_type = existing["media_type"] or ""
+            media_info = files.get("media") or files.get("file")
+            if media_info and media_info.get("content"):
+                if media_path:
+                    self.remove_upload_file(media_path)
+                media_path, media_name = save_uploaded_file(media_info, ANNOUNCEMENTS_UPLOAD_DIR)
+                media_type = self.detect_media_type(media_name or "")
             conn.execute(
-                "UPDATE announcements SET title = ?, content = ?, priority = ?, updated_by = ?, updated_at = ? WHERE id = ?",
+                "UPDATE announcements SET title = ?, content = ?, priority = ?, media_path = ?, media_name = ?, media_type = ?, updated_by = ?, updated_at = ? WHERE id = ?",
                 (
-                    (data.get("title") or existing["title"]).strip(),
-                    (data.get("content") or existing["content"]).strip(),
-                    (data.get("priority") or existing["priority"]).strip(),
+                    (fields.get("title") or existing["title"]).strip(),
+                    (fields.get("content") or existing["content"]).strip(),
+                    (fields.get("priority") or existing["priority"]).strip(),
+                    media_path,
+                    media_name,
+                    media_type,
                     updated_by,
                     now_iso(),
                     ann_id,
