@@ -98,6 +98,9 @@ function applyAuthUI() {
   document.querySelectorAll(".admin-only").forEach((el) => {
     el.classList.toggle("hidden", !state.isAdmin);
   });
+  document.querySelectorAll(".student-only").forEach((el) => {
+    el.classList.toggle("hidden", state.isAdmin);
+  });
 
   if (state.isAdmin) {
     roleBadge.textContent = `Admin: ${state.admin?.full_name || state.admin?.username}`;
@@ -1808,20 +1811,85 @@ async function submitSidangUpload(e) {
       document.getElementById("sidangUploadForm").reset();
       loadSidangList();
     } else {
-      resBox.className = "banner-info mt-20";
-      resBox.style.background = "#fee2e2";
-      resBox.style.borderColor = "#fca5a5";
-      resBox.style.color = "#991b1b";
+      const peerHtml = (res.peer_matches || []).length
+        ? `<div class="report-detail-item" style="background:#fff1f2;border-color:#fda4af;margin-top:10px">
+            <strong style="color:#9f1239">Terdeteksi Kesamaan dengan Materi Siswa Lain:</strong>
+            <ul style="margin:6px 0 0 18px">
+              ${res.peer_matches
+                .map((p) => `<li><strong>${escapeHtml(p.student_name)}</strong> (${escapeHtml(p.student_class)}) — Kesamaan <strong>${p.similarity_pct}%</strong></li>`)
+                .join("")}
+            </ul>
+          </div>`
+        : "";
+
+      const tipsHtml = (res.tips || []).length
+        ? `<div class="report-detail-item" style="background:#eff6ff;border-color:#bfdbfe;margin-top:10px">
+            <strong style="color:#1e3a8a">Tips Menurunkan Nilai AI Detector &amp; Plagiarism:</strong>
+            <ol style="margin:6px 0 0 18px;display:grid;gap:4px">
+              ${res.tips.map((t) => `<li>${escapeHtml(t)}</li>`).join("")}
+            </ol>
+          </div>`
+        : "";
+
+      const sentencesHtml = (res.sentences_analysis || [])
+        .map((s) => {
+          if (s.flag === "ai") return `<span class="hl-ai" title="${escapeHtml(s.reason)}">${escapeHtml(s.text)}</span> `;
+          if (s.flag === "plagiarism") return `<span class="hl-plag" title="${escapeHtml(s.reason)}">${escapeHtml(s.text)}</span> `;
+          if (s.flag === "both") return `<span class="hl-both" title="${escapeHtml(s.reason)}">${escapeHtml(s.text)}</span> `;
+          return `${escapeHtml(s.text)} `;
+        })
+        .join("");
+
+      resBox.className = "grade-report-card mt-20";
+      resBox.style = "";
       resBox.innerHTML = `
-        <strong>Upload Ditolak (&gt; 70%)!</strong> ${escapeHtml(res.message)}<br/>
-        • <strong>AI Detector:</strong> ${res.ai_score}% (${escapeHtml(res.ai_notes)})<br/>
-        • <strong>Plagiarism:</strong> ${res.plagiarism_score}% (${escapeHtml(res.plagiarism_notes)})
+        <div class="report-header">
+          <div>
+            <div style="font-size:12px;font-weight:700;color:var(--navy-700)">SMK INDUSTRI NASIONAL 1 — LAPORAN CEK AI &amp; PLAGIARISM</div>
+            <h3 style="margin-top:2px;color:#991b1b">Upload Ditolak — Terindikasi AI / Plagiarism</h3>
+            <div class="muted" style="font-size:12.5px">
+              ${escapeHtml(document.getElementById("sidangName").value)} • NIS: ${escapeHtml(document.getElementById("sidangNis").value)} • ${escapeHtml(document.getElementById("sidangClass").value)}
+            </div>
+            <div class="muted" style="font-size:12px">Judul: ${escapeHtml(document.getElementById("sidangTitle").value)}</div>
+          </div>
+          <button type="button" class="btn btn-sm btn-primary no-print" onclick="downloadSidangReportPdf()">Download Laporan (PDF)</button>
+        </div>
+
+        <div class="stats-grid" style="margin-top:10px">
+          <div class="stat-card ${res.ai_score > 70 ? "red" : "amber"}">
+            <div class="stat-label">AI Detector (Batas Maks. 70%)</div>
+            <div class="stat-value">${res.ai_score}%</div>
+            <div class="stat-sub">${escapeHtml(res.ai_notes)}</div>
+          </div>
+          <div class="stat-card ${res.plagiarism_score > 70 || (res.peer_matches || []).some((p) => p.similarity_pct >= 50) ? "red" : "amber"}">
+            <div class="stat-label">Plagiarism Score (Batas Maks. 70%)</div>
+            <div class="stat-value">${res.plagiarism_score}%</div>
+            <div class="stat-sub">${escapeHtml(res.plagiarism_notes)}</div>
+          </div>
+        </div>
+
+        ${peerHtml}
+        ${tipsHtml}
+
+        <div class="report-detail-item" style="margin-top:10px;background:#fff">
+          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px">
+            <strong>Penandaan Warna Naskah (Model SciSpace):</strong>
+            <div class="badges">
+              <span class="hl-ai" style="font-size:11.5px">Terindikasi AI</span>
+              <span class="hl-plag" style="font-size:11.5px">Terindikasi Plagiarism / Sama Teman</span>
+              <span class="hl-both" style="font-size:11.5px">Keduanya</span>
+            </div>
+          </div>
+          <div style="line-height:1.75;font-size:13.5px;max-height:300px;overflow-y:auto;padding:8px;border:1px solid var(--border);border-radius:8px">
+            ${sentencesHtml}
+          </div>
+        </div>
       `;
       resBox.classList.remove("hidden");
       document.getElementById("appealAiScore").value = res.ai_score;
       document.getElementById("appealPlagScore").value = res.plagiarism_score;
       appealBox.classList.remove("hidden");
-      showToast("Nilai AI atau Plagiarism > 70%. Silakan ajukan sanggahan dengan screenshot JPG.", true);
+      showToast("Upload ditolak! Periksa laporan penandaan warna atau ajukan sanggahan.", true);
     }
   } catch (err) {
     showToast(err.message, true);
@@ -1888,7 +1956,8 @@ async function loadSidangList() {
           <td>
             <div class="btn-group">
               <button class="btn btn-sm btn-green" onclick="reviewSidang(${r.id}, 'acc')">ACC</button>
-              <button class="btn btn-sm btn-red" onclick="reviewSidang(${r.id}, 'reject')">Tidak ACC</button>
+              <button class="btn btn-sm btn-outline" onclick="reviewSidang(${r.id}, 'reject')">Tidak ACC</button>
+              <button class="btn btn-sm btn-red" onclick="deleteSidang(${r.id})">Hapus</button>
             </div>
           </td>
         </tr>
@@ -1963,6 +2032,12 @@ async function deleteSidang(id) {
   } catch (err) {
     showToast(err.message, true);
   }
+}
+
+function downloadSidangReportPdf() {
+  document.body.classList.add("printing-sidang-report");
+  window.print();
+  setTimeout(() => document.body.classList.remove("printing-sidang-report"), 500);
 }
 
 // --- AUTH ---
