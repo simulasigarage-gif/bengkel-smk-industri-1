@@ -217,6 +217,15 @@ def init_db() -> None:
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS students (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                absent_no INTEGER NOT NULL DEFAULT 1,
+                nis TEXT NOT NULL DEFAULT '',
+                name TEXT NOT NULL,
+                class_name TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
             """
         )
 
@@ -453,6 +462,10 @@ class BengkelHandler(BaseHTTPRequestHandler):
             return self.handle_download_template(query)
         if path == "/api/submissions":
             return self.handle_list_submissions(query)
+        if path == "/api/students":
+            return self.handle_list_students(query)
+        if path == "/api/students/template":
+            return self.handle_download_student_template()
 
         self.send_json(404, {"error": "Endpoint tidak ditemukan."})
 
@@ -503,6 +516,14 @@ class BengkelHandler(BaseHTTPRequestHandler):
                 return self.handle_bulk_delete_submissions()
             if path == "/api/submissions":
                 return self.handle_create_submission()
+            if path == "/api/students":
+                if not self.require_admin():
+                    return
+                return self.handle_create_student()
+            if path == "/api/students/import":
+                if not self.require_admin():
+                    return
+                return self.handle_import_students()
 
             self.send_json(404, {"error": "Endpoint tidak ditemukan."})
         except ValueError as exc:
@@ -590,6 +611,11 @@ class BengkelHandler(BaseHTTPRequestHandler):
                     if row and row["file_path"]:
                         self.remove_upload_file(row["file_path"])
                     conn.execute("DELETE FROM submissions WHERE id = ?", (sub_id,))
+                return self.send_json(200, {"ok": True})
+            if path.startswith("/api/students/"):
+                stu_id = int(path.split("/")[-1])
+                with get_db() as conn:
+                    conn.execute("DELETE FROM students WHERE id = ?", (stu_id,))
                 return self.send_json(200, {"ok": True})
 
             self.send_json(404, {"error": "Endpoint tidak ditemukan."})
@@ -1296,6 +1322,170 @@ class BengkelHandler(BaseHTTPRequestHandler):
                     self.remove_upload_file(r["file_path"])
             conn.execute(f"DELETE FROM submissions WHERE id IN ({placeholders})", ids)
         self.send_json(200, {"ok": True, "deleted": len(ids)})
+
+    def task_applies_to_class(self, task_class: str, selected_class: str) -> bool:
+        tc = (task_class or "").lower().strip()
+        sc = (selected_class or "").lower().strip()
+        if not tc or not sc:
+            return True
+        if "semua" in tc or "all" in tc:
+            return True
+        if sc in tc:
+            return True
+        # Support patterns like "X TBSM 1 & 2" -> matches "X TBSM 1" and "X TBSM 2"
+        parts = sc.split()
+        if len(parts) == 3 and parts[0] in tc and parts[1] in tc and parts[2] in tc:
+            return True
+        return False
+
+    def handle_list_students(self, query: dict) -> None:
+        class_name = (query.get("class_name", [""])[0] or "").strip()
+        if not class_name:
+            return self.send_json(200, {"students": [], "assignments": []})
+
+        is_admin = self.get_current_admin() is not None
+        with get_db() as conn:
+            stu_rows = conn.execute(
+                "SELECT * FROM students WHERE class_name = ? ORDER BY absent_no ASC, name ASC",
+                (class_name,),
+            ).fetchall()
+            all_tasks = conn.execute(
+                "SELECT id, title, subject, class_name, due_date FROM assignments ORDER BY due_date ASC, id DESC"
+            ).fetchall()
+            subs = conn.execute(
+                "SELECT id, assignment_id, student_name, student_nis, student_class, score, is_late, submitted_at FROM submissions WHERE student_class = ? ORDER BY id DESC",
+                (class_name,),
+            ).fetchall()
+
+        relevant_tasks = [dict(t) for t in all_tasks if self.task_applies_to_class(t["class_name"], class_name)]
+
+        # Index submissions by (assignment_id, nis) and (assignment_id, lower_name)
+        by_nis: dict[tuple[int, str], dict] = {}
+        by_name: dict[tuple[int, str], dict] = {}
+        for s in subs:
+            sd = dict(s)
+            nis_key = (sd["assignment_id"], (sd["student_nis"] or "").strip().lower())
+            name_key = (sd["assignment_id"], (sd["student_name"] or "").strip().lower())
+            if nis_key[1] and nis_key not in by_nis:
+                by_nis[nis_key] = sd
+            if name_key[1] and name_key not in by_name:
+                by_name[name_key] = sd
+
+        students_out = []
+        for st in stu_rows:
+            s_nis = (st["nis"] or "").strip().lower()
+            s_name = (st["name"] or "").strip().lower()
+            task_statuses = []
+            for t in relevant_tasks:
+                matched_sub = by_nis.get((t["id"], s_nis)) if s_nis else None
+                if not matched_sub:
+                    matched_sub = by_name.get((t["id"], s_name))
+                task_statuses.append({
+                    "assignment_id": t["id"],
+                    "submitted": matched_sub is not None,
+                    "score": matched_sub["score"] if matched_sub else None,
+                    "is_late": bool(matched_sub["is_late"]) if matched_sub else False,
+                })
+            entry = {
+                "absent_no": st["absent_no"],
+                "name": st["name"],
+                "class_name": st["class_name"],
+                "task_statuses": task_statuses,
+            }
+            if is_admin:
+                entry["id"] = st["id"]
+                entry["nis"] = st["nis"]
+            students_out.append(entry)
+
+        self.send_json(200, {"students": students_out, "assignments": relevant_tasks})
+
+    def handle_create_student(self) -> None:
+        data = self.parse_json_body()
+        absent_no = int(data.get("absent_no") or 1)
+        nis = (data.get("nis") or "").strip()
+        name = (data.get("name") or "").strip()
+        class_name = (data.get("class_name") or "").strip()
+        if not name or not class_name:
+            raise ValueError("Nama siswa dan kelas wajib diisi.")
+        with get_db() as conn:
+            cur = conn.execute(
+                "INSERT INTO students (absent_no, nis, name, class_name, created_at) VALUES (?, ?, ?, ?, ?)",
+                (absent_no, nis, name, class_name, now_iso()),
+            )
+            row = conn.execute("SELECT * FROM students WHERE id = ?", (cur.lastrowid,)).fetchone()
+        self.send_json(201, dict(row))
+
+    def handle_download_student_template(self) -> None:
+        rows = [
+            ["No Absen", "NIS", "Nama Siswa", "Kelas"],
+            ["1", "1001", "Ahmad Pratama", "X TBSM 1"],
+            ["2", "1002", "Budi Santoso", "X TBSM 1"],
+            ["3", "1003", "Citra Lestari", "X TBSM 2"],
+        ]
+        data = self.build_xlsx_bytes(rows)
+        self.send_response(200)
+        self.send_header("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+        self.send_header("Content-Disposition", 'attachment; filename="Template_Data_Siswa_SMK.xlsx"')
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def handle_import_students(self) -> None:
+        _, files = self.parse_multipart()
+        file_info = files.get("file")
+        if not file_info or not file_info.get("content"):
+            raise ValueError("Pilih file Excel (.xlsx atau .csv) terlebih dahulu.")
+        fname = (file_info.get("filename") or "").lower()
+        content = file_info["content"]
+        if fname.endswith(".xlsx"):
+            rows = self.parse_xlsx_rows(content)
+        elif fname.endswith(".csv"):
+            text = content.decode("utf-8-sig", errors="replace")
+            rows = list(csv.reader(io.StringIO(text)))
+        else:
+            raise ValueError("Format file harus .xlsx (Excel) atau .csv.")
+
+        imported = 0
+        with get_db() as conn:
+            for idx, r in enumerate(rows):
+                cells = [c.strip() for c in r]
+                if not any(cells):
+                    continue
+                first_lower = cells[0].lower()
+                if idx == 0 and any(h in first_lower for h in ("absen", "no", "nis", "nama")):
+                    continue
+                try:
+                    absent_no = int(float(cells[0])) if cells[0] else (imported + 1)
+                except ValueError:
+                    absent_no = imported + 1
+                nis = cells[1] if len(cells) > 1 else ""
+                name = cells[2] if len(cells) > 2 else ""
+                class_name = cells[3] if len(cells) > 3 else ""
+                if not name or not class_name:
+                    continue
+                existing = None
+                if nis:
+                    existing = conn.execute(
+                        "SELECT id FROM students WHERE nis = ? AND class_name = ?", (nis, class_name)
+                    ).fetchone()
+                if not existing:
+                    existing = conn.execute(
+                        "SELECT id FROM students WHERE LOWER(name) = LOWER(?) AND class_name = ?", (name, class_name)
+                    ).fetchone()
+                if existing:
+                    conn.execute(
+                        "UPDATE students SET absent_no = ?, nis = ?, name = ? WHERE id = ?",
+                        (absent_no, nis, name, existing["id"]),
+                    )
+                else:
+                    conn.execute(
+                        "INSERT INTO students (absent_no, nis, name, class_name, created_at) VALUES (?, ?, ?, ?, ?)",
+                        (absent_no, nis, name, class_name, now_iso()),
+                    )
+                imported += 1
+        if imported == 0:
+            raise ValueError("Tidak ada data siswa valid yang terbaca. Pastikan kolom: No Absen | NIS | Nama Siswa | Kelas.")
+        self.send_json(200, {"ok": True, "imported": imported})
 
     def handle_update_assignment(self, task_id: int) -> None:
         data = self.parse_json_body()
