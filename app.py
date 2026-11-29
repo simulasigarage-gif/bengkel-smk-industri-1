@@ -965,15 +965,15 @@ class BengkelHandler(BaseHTTPRequestHandler):
         admin = self.get_current_admin()
         assignment_id = query.get("assignment_id", [""])[0]
         class_name = (query.get("class_name", [""])[0] or "").strip()
-        student_nis = (query.get("nis", [""])[0] or "").strip()
+        lookup = (query.get("nis", [""])[0] or query.get("q", [""])[0] or "").strip()
 
-        # Public/student can only check their own submissions by NIS, or Admin sees all
-        if not admin and not student_nis:
+        # Public/student can check their own submissions by Nama or NIS, or Admin sees all
+        if not admin and not lookup:
             return self.send_json(401, {"error": "Login Admin diperlukan untuk melihat seluruh pengumpulan tugas."})
 
         sql = """
             SELECT s.*, a.title AS assignment_title, a.subject AS assignment_subject,
-                   a.due_date AS assignment_due_date, a.task_type, a.grading_mode
+                   a.due_date AS assignment_due_date, a.task_type, a.grading_mode, a.questions_json
             FROM submissions s
             JOIN assignments a ON a.id = s.assignment_id
             WHERE 1=1
@@ -985,9 +985,9 @@ class BengkelHandler(BaseHTTPRequestHandler):
         if admin and class_name:
             sql += " AND s.student_class = ?"
             params.append(class_name)
-        if not admin and student_nis:
-            sql += " AND s.student_nis = ?"
-            params.append(student_nis)
+        if not admin and lookup:
+            sql += " AND (s.student_nis = ? OR LOWER(s.student_name) LIKE LOWER(?))"
+            params.extend([lookup, f"%{lookup}%"])
         sql += " ORDER BY s.id DESC"
         with get_db() as conn:
             rows = conn.execute(sql, params).fetchall()
