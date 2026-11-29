@@ -1,7 +1,9 @@
+import csv
 import difflib
 import email.parser
 import hashlib
 import hmac
+import io
 import json
 import mimetypes
 import os
@@ -11,6 +13,8 @@ import sqlite3
 import urllib.error
 import urllib.parse
 import urllib.request
+import xml.etree.ElementTree as ET
+import zipfile
 from datetime import datetime, timedelta, timezone
 from http import cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -483,6 +487,10 @@ class BengkelHandler(BaseHTTPRequestHandler):
                 if not self.require_admin():
                     return
                 return self.handle_create_document()
+            if path == "/api/assignments/import-questions":
+                if not self.require_admin():
+                    return
+                return self.handle_import_questions()
             if path == "/api/assignments":
                 if not self.require_admin():
                     return
@@ -568,6 +576,14 @@ class BengkelHandler(BaseHTTPRequestHandler):
                     if row and row["file_path"]:
                         self.remove_upload_file(row["file_path"])
                     conn.execute("DELETE FROM assignments WHERE id = ?", (task_id,))
+                return self.send_json(200, {"ok": True})
+            if path.startswith("/api/submissions/"):
+                sub_id = int(path.split("/")[-1])
+                with get_db() as conn:
+                    row = conn.execute("SELECT file_path FROM submissions WHERE id = ?", (sub_id,)).fetchone()
+                    if row and row["file_path"]:
+                        self.remove_upload_file(row["file_path"])
+                    conn.execute("DELETE FROM submissions WHERE id = ?", (sub_id,))
                 return self.send_json(200, {"ok": True})
 
             self.send_json(404, {"error": "Endpoint tidak ditemukan."})
@@ -926,6 +942,179 @@ class BengkelHandler(BaseHTTPRequestHandler):
             )
             row = conn.execute("SELECT * FROM assignments WHERE id = ?", (cur.lastrowid,)).fetchone()
         self.send_json(201, dict(row))
+
+    def parse_docx_paragraphs(self, content: bytes) -> list[str]:
+        with zipfile.ZipFile(io.BytesIO(content)) as zf:
+            xml_data = zf.read("word/document.xml")
+        root = ET.fromstring(xml_data)
+        ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
+        lines = []
+        for p in root.findall(".//w:p", ns):
+            texts = [t.text or "" for t in p.findall(".//w:t", ns)]
+            line = "".join(texts).strip()
+            if line:
+                lines.append(line)
+        return lines
+
+    def parse_xlsx_rows(self, content: bytes) -> list[list[str]]:
+        with zipfile.ZipFile(io.BytesIO(content)) as zf:
+            shared_strings: list[str] = []
+            if "xl/sharedStrings.xml" in zf.namelist():
+                ss_root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+                for si in ss_root:
+                    parts = [t.text or "" for t in si.iter() if t.tag.endswith("}t")]
+                    shared_strings.append("".join(parts))
+
+            sheet_name = "xl/worksheets/sheet1.xml"
+            if sheet_name not in zf.namelist():
+                sheets = sorted(n for n in zf.namelist() if n.startswith("xl/worksheets/sheet") and n.endswith(".xml"))
+                if not sheets:
+                    return []
+                sheet_name = sheets[0]
+
+            s_root = ET.fromstring(zf.read(sheet_name))
+            rows_out: list[list[str]] = []
+            for row_el in s_root.iter():
+                if not row_el.tag.endswith("}row"):
+                    continue
+                row_vals: dict[int, str] = {}
+                max_col = -1
+                for cell in row_el:
+                    if not cell.tag.endswith("}c"):
+                        continue
+                    ref = cell.attrib.get("r", "")
+                    col_letters = re.match(r"^([A-Z]+)", ref)
+                    if col_letters:
+                        col_idx = 0
+                        for ch in col_letters.group(1):
+                            col_idx = col_idx * 26 + (ord(ch) - ord("A") + 1)
+                        col_idx -= 1
+                    else:
+                        col_idx = max_col + 1
+                    max_col = max(max_col, col_idx)
+
+                    cell_type = cell.attrib.get("t", "")
+                    val = ""
+                    if cell_type == "inlineStr":
+                        val = "".join(t.text or "" for t in cell.iter() if t.tag.endswith("}t"))
+                    else:
+                        v_el = next((c for c in cell if c.tag.endswith("}v")), None)
+                        if v_el is not None and v_el.text is not None:
+                            val = v_el.text
+                            if cell_type == "s":
+                                try:
+                                    val = shared_strings[int(val)]
+                                except (ValueError, IndexError):
+                                    pass
+                    row_vals[col_idx] = val.strip()
+                if max_col >= 0:
+                    rows_out.append([row_vals.get(i, "") for i in range(max_col + 1)])
+            return rows_out
+
+    def parse_questions_from_lines(self, lines: list[str], task_type: str) -> list[dict]:
+        questions: list[dict] = []
+        current: dict | None = None
+
+        def flush():
+            if current and current.get("question"):
+                questions.append(current)
+
+        for raw in lines:
+            line = raw.strip()
+            if not line:
+                continue
+            m_opt = re.match(r"^([A-Da-d])[\.\)\:]\s*(.+)$", line)
+            m_key = re.match(r"^(?:kunci|jawaban|kunci jawaban|answer)\s*[:\-]\s*(.+)$", line, re.IGNORECASE)
+            m_num = re.match(r"^\d+[\.\)]\s*(.+)$", line)
+
+            if m_opt and task_type == "mcq" and current is not None:
+                opt_letter = m_opt.group(1).upper()
+                current.setdefault("options", {"A": "", "B": "", "C": "", "D": ""})[opt_letter] = m_opt.group(2).strip()
+            elif m_key and current is not None:
+                val = m_key.group(1).strip()
+                if task_type == "mcq":
+                    m_letter = re.match(r"^([A-Da-d])\b", val)
+                    if m_letter:
+                        current["correct"] = m_letter.group(1).upper()
+                else:
+                    current["answer_key"] = val
+            elif m_num:
+                flush()
+                if task_type == "mcq":
+                    current = {"question": m_num.group(1).strip(), "options": {"A": "", "B": "", "C": "", "D": ""}, "correct": "A"}
+                else:
+                    current = {"question": m_num.group(1).strip(), "answer_key": ""}
+            else:
+                if current is None:
+                    if task_type == "mcq":
+                        current = {"question": line, "options": {"A": "", "B": "", "C": "", "D": ""}, "correct": "A"}
+                    else:
+                        current = {"question": line, "answer_key": ""}
+                else:
+                    current["question"] = f"{current['question']} {line}".strip()
+        flush()
+        return questions
+
+    def parse_questions_from_table(self, rows: list[list[str]], task_type: str) -> list[dict]:
+        questions: list[dict] = []
+        for idx, r in enumerate(rows):
+            cells = [c.strip() for c in r]
+            if not any(cells):
+                continue
+            first_lower = cells[0].lower()
+            if idx == 0 and any(h in first_lower for h in ("no", "soal", "pertanyaan", "question")):
+                continue
+            # Skip leading number column if cell[0] is digits
+            if cells[0].isdigit() and len(cells) >= 2:
+                cells = cells[1:]
+            q_text = cells[0] if len(cells) > 0 else ""
+            if not q_text:
+                continue
+            if task_type == "mcq":
+                opt_a = cells[1] if len(cells) > 1 else ""
+                opt_b = cells[2] if len(cells) > 2 else ""
+                opt_c = cells[3] if len(cells) > 3 else ""
+                opt_d = cells[4] if len(cells) > 4 else ""
+                corr = (cells[5] if len(cells) > 5 else "A").upper()[:1]
+                if corr not in ("A", "B", "C", "D"):
+                    corr = "A"
+                questions.append({
+                    "question": q_text,
+                    "options": {"A": opt_a, "B": opt_b, "C": opt_c, "D": opt_d},
+                    "correct": corr,
+                })
+            else:
+                ans_key = cells[1] if len(cells) > 1 else ""
+                questions.append({"question": q_text, "answer_key": ans_key})
+        return questions
+
+    def handle_import_questions(self) -> None:
+        fields, files = self.parse_multipart()
+        task_type = (fields.get("task_type") or "mcq").strip()
+        if task_type not in ("mcq", "essay"):
+            task_type = "mcq"
+        file_info = files.get("file")
+        if not file_info or not file_info.get("content"):
+            raise ValueError("Pilih file Word (.docx) atau Excel (.xlsx / .csv) terlebih dahulu.")
+
+        fname = (file_info.get("filename") or "").lower()
+        content = file_info["content"]
+        if fname.endswith(".docx"):
+            lines = self.parse_docx_paragraphs(content)
+            questions = self.parse_questions_from_lines(lines, task_type)
+        elif fname.endswith(".xlsx"):
+            rows = self.parse_xlsx_rows(content)
+            questions = self.parse_questions_from_table(rows, task_type)
+        elif fname.endswith(".csv"):
+            text = content.decode("utf-8-sig", errors="replace")
+            rows = list(csv.reader(io.StringIO(text)))
+            questions = self.parse_questions_from_table(rows, task_type)
+        else:
+            raise ValueError("Format file harus .docx (Word), .xlsx (Excel), atau .csv.")
+
+        if not questions:
+            raise ValueError("Tidak ada soal yang terbaca dari file. Periksa format soal pada file Anda.")
+        self.send_json(200, {"questions": questions, "count": len(questions)})
 
     def handle_update_assignment(self, task_id: int) -> None:
         data = self.parse_json_body()
