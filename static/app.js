@@ -3,6 +3,7 @@ const state = {
   admin: null,
   inventory: [],
   assignments: [],
+  submissions: [],
 };
 
 function escapeHtml(str) {
@@ -915,7 +916,7 @@ async function loadSubmissions() {
   const summaryEl = document.getElementById("adminClassSummary");
 
   if (!state.isAdmin && !nis) {
-    tbody.innerHTML = `<tr><td colspan="7" class="muted">Masukkan NIS Anda di atas lalu klik "Cek Tugas Saya" untuk melihat status pengumpulan dan nilai.</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="7" class="muted">Masukkan Nama atau NIS Anda di atas lalu klik "Cek Tugas Saya" untuk melihat status pengumpulan, rubrik penilaian, dan nilai.</td></tr>`;
     summaryEl.innerHTML = "";
     return;
   }
@@ -927,6 +928,7 @@ async function loadSubmissions() {
 
   try {
     const rows = await api(url);
+    state.submissions = rows;
     if (state.isAdmin) {
       const classes = ["X TBSM 1", "X TBSM 2", "XI TBSM 1", "XI TBSM 2", "XII TBSM 1", "XII TBSM 2"];
       const counts = {};
@@ -964,8 +966,8 @@ async function loadSubmissions() {
             </td>
             <td>
               <div class="btn-group">
-                <button class="btn btn-sm btn-outline" onclick='openDetailGradeModal(${JSON.stringify(s)})'>Detail / Unduh</button>
-                <button class="btn btn-sm btn-primary admin-only ${state.isAdmin ? "" : "hidden"}" onclick='openGradeModal(${JSON.stringify(s)})'>Beri Nilai</button>
+                <button class="btn btn-sm btn-outline" onclick="openDetailGradeModalById(${s.id})">Detail / Unduh</button>
+                <button class="btn btn-sm btn-primary admin-only ${state.isAdmin ? "" : "hidden"}" onclick="openGradeModalById(${s.id})">Beri Nilai</button>
               </div>
             </td>
           </tr>
@@ -975,6 +977,16 @@ async function loadSubmissions() {
   } catch (err) {
     tbody.innerHTML = `<tr><td colspan="7" class="muted">${escapeHtml(err.message)}</td></tr>`;
   }
+}
+
+function openGradeModalById(subId) {
+  const sub = state.submissions.find((s) => s.id === subId);
+  if (sub) openGradeModal(sub);
+}
+
+function openDetailGradeModalById(subId) {
+  const sub = state.submissions.find((s) => s.id === subId);
+  if (sub) openDetailGradeModal(sub);
 }
 
 function openGradeModal(sub) {
@@ -1133,6 +1145,16 @@ async function deleteOpname(id) {
 // --- DETAIL PENILAIAN & DOWNLOAD PDF / JPG ---
 let currentGradeDetail = null;
 
+function getRubricSummaryText(sub) {
+  if (sub.task_type === "mcq") {
+    return "Rubrik Pilihan Ganda: Setiap jawaban benar bernilai sama. Rumus Nilai = (Jumlah Jawaban Benar / Total Soal) × 100.";
+  }
+  if (sub.task_type === "essay" && sub.grading_mode === "auto") {
+    return "Rubrik Essay Otomatis: Skor per soal dihitung dari Bobot Kata Kunci Kunci Jawaban (70%) + Kemiripan Kalimat / Similarity (30%) (atau evaluasi AI Gemini). Nilai Akhir = Rata-rata skor seluruh soal.";
+  }
+  return "Rubrik Penilaian Manual: Nilai ditentukan oleh Guru / Kepala Bengkel berdasarkan ketepatan jawaban, kelengkapan dokumen/praktik, serta ketepatan waktu pengumpulan.";
+}
+
 function openDetailGradeModal(sub) {
   currentGradeDetail = sub;
   let details = [];
@@ -1141,7 +1163,28 @@ function openDetailGradeModal(sub) {
   } catch {
     details = [];
   }
+  // Fallback for older submissions that have questions_json + answers_json
+  if (!details.length && sub.questions_json && sub.answers_json) {
+    try {
+      const qs = JSON.parse(sub.questions_json || "[]");
+      const ans = JSON.parse(sub.answers_json || "[]");
+      details = qs.map((q, idx) => ({
+        no: idx + 1,
+        question: q.question || "",
+        student_answer: ans[idx] || "-",
+        correct_answer: q.correct || "",
+        answer_key: q.answer_key || "",
+        score: sub.task_type === "mcq" ? (String(ans[idx] || "").toUpperCase() === String(q.correct || "").toUpperCase() ? 100 : 0) : (sub.score ?? 0),
+        similarity_pct: sub.task_type === "mcq" ? (String(ans[idx] || "").toUpperCase() === String(q.correct || "").toUpperCase() ? 100 : 0) : (sub.score ?? 0),
+        reason: sub.feedback || "Data rincian dari riwayat pengumpulan.",
+      }));
+    } catch {
+      details = [];
+    }
+  }
   currentGradeDetail._parsedDetails = details;
+  const rubricText = getRubricSummaryText(sub);
+  currentGradeDetail._rubricText = rubricText;
 
   const scoreText = sub.score !== null && sub.score !== undefined ? `${sub.score}` : "-";
   const detailsHtml = details.length
@@ -1196,7 +1239,11 @@ function openDetailGradeModal(sub) {
         <div class="num">${scoreText}</div>
       </div>
     </div>
-    ${sub.feedback ? `<div class="banner-info" style="margin-bottom:10px"><strong>Ringkasan Penilaian:</strong> ${escapeHtml(sub.feedback)}</div>` : ""}
+    <div class="report-detail-item" style="background:#eff6ff;border-color:#bfdbfe;margin-bottom:10px">
+      <strong>Rubrik &amp; Indikator Penilaian:</strong><br/>
+      <span>${escapeHtml(rubricText)}</span>
+    </div>
+    ${sub.feedback ? `<div class="banner-info" style="margin-bottom:10px"><strong>Ringkasan Perhitungan Nilai:</strong> ${escapeHtml(sub.feedback)}</div>` : ""}
     <div>
       <strong style="font-size:13.5px">Rincian Evaluasi Jawaban:</strong>
       ${detailsHtml}
@@ -1277,8 +1324,17 @@ function downloadGradeJpg() {
   let y = 140;
   ctx.fillStyle = "#0f172a";
   ctx.font = "bold 15px Segoe UI, sans-serif";
-  ctx.fillText("Ringkasan Penilaian:", 30, y);
-  y += 22;
+  ctx.fillText("Rubrik & Indikator Penilaian:", 30, y);
+  y += 20;
+  ctx.fillStyle = "#1e3a8a";
+  ctx.font = "13px Segoe UI, sans-serif";
+  y = wrapCanvasText(ctx, sub._rubricText || getRubricSummaryText(sub), 30, y, width - 60, 18);
+  y += 10;
+
+  ctx.fillStyle = "#0f172a";
+  ctx.font = "bold 15px Segoe UI, sans-serif";
+  ctx.fillText("Ringkasan Perhitungan Nilai:", 30, y);
+  y += 20;
   ctx.fillStyle = "#334155";
   ctx.font = "14px Segoe UI, sans-serif";
   y = wrapCanvasText(ctx, sub.feedback || (sub.score !== null ? "Dinilai oleh Guru/Pemeriksa." : "Menunggu penilaian."), 30, y, width - 60, 20);
