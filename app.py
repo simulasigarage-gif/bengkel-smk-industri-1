@@ -181,6 +181,30 @@ def init_db() -> None:
                 feedback TEXT NOT NULL DEFAULT '',
                 FOREIGN KEY (assignment_id) REFERENCES assignments(id) ON DELETE CASCADE
             );
+
+            CREATE TABLE IF NOT EXISTS stock_opnames (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                opname_month TEXT NOT NULL,
+                opname_date TEXT NOT NULL,
+                inspector_name TEXT NOT NULL,
+                inventory_id INTEGER NOT NULL,
+                system_qty INTEGER NOT NULL,
+                actual_qty INTEGER NOT NULL,
+                difference INTEGER NOT NULL,
+                condition TEXT NOT NULL DEFAULT 'Baik',
+                notes TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (inventory_id) REFERENCES inventory(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS announcements (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT NOT NULL,
+                content TEXT NOT NULL,
+                priority TEXT NOT NULL DEFAULT 'Penting',
+                updated_by TEXT NOT NULL DEFAULT 'Admin Bengkel',
+                updated_at TEXT NOT NULL
+            );
             """
         )
 
@@ -189,6 +213,19 @@ def init_db() -> None:
             conn.execute(
                 "INSERT INTO admins (username, password_hash, full_name, created_at) VALUES (?, ?, ?, ?)",
                 (ADMIN_USERNAME, hash_password(ADMIN_PASSWORD), "Kepala Bengkel / Admin", now_iso()),
+            )
+
+        ann_count = conn.execute("SELECT COUNT(*) FROM announcements").fetchone()[0]
+        if ann_count == 0:
+            conn.execute(
+                "INSERT INTO announcements (title, content, priority, updated_by, updated_at) VALUES (?, ?, ?, ?, ?)",
+                (
+                    "Tata Tertib & Keselamatan Praktik Bengkel TBSM",
+                    "Seluruh siswa X, XI, dan XII TBSM wajib mengenakan wearpack, sepatu safety, serta mengembalikan alat praktik ke tempat semula setelah selesai praktik.",
+                    "Penting",
+                    "Kepala Bengkel / Admin",
+                    now_iso(),
+                ),
             )
 
         # Seed sample data only if inventory, documents, and assignments are all empty
@@ -369,10 +406,14 @@ class BengkelHandler(BaseHTTPRequestHandler):
         if path == "/api/dashboard":
             return self.handle_dashboard()
 
+        if path == "/api/announcements":
+            return self.handle_list_announcements()
         if path == "/api/inventory":
             return self.handle_list_inventory(query)
         if path == "/api/loans":
             return self.handle_list_loans()
+        if path == "/api/stock-opnames":
+            return self.handle_list_stock_opnames(query)
         if path == "/api/documents":
             return self.handle_list_documents(query)
         if path == "/api/assignments":
@@ -391,6 +432,10 @@ class BengkelHandler(BaseHTTPRequestHandler):
                 return self.handle_login()
             if path == "/api/logout":
                 return self.handle_logout()
+            if path == "/api/announcements":
+                if not self.require_admin():
+                    return
+                return self.handle_create_announcement()
             if path == "/api/inventory":
                 if not self.require_admin():
                     return
@@ -399,6 +444,10 @@ class BengkelHandler(BaseHTTPRequestHandler):
                 if not self.require_admin():
                     return
                 return self.handle_create_loan()
+            if path == "/api/stock-opnames":
+                if not self.require_admin():
+                    return
+                return self.handle_create_stock_opname()
             if path == "/api/documents":
                 if not self.require_admin():
                     return
@@ -420,6 +469,11 @@ class BengkelHandler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         try:
+            if path.startswith("/api/announcements/"):
+                if not self.require_admin():
+                    return
+                ann_id = int(path.split("/")[-1])
+                return self.handle_update_announcement(ann_id)
             if path.startswith("/api/inventory/"):
                 if not self.require_admin():
                     return
@@ -453,6 +507,16 @@ class BengkelHandler(BaseHTTPRequestHandler):
         if not self.require_admin():
             return
         try:
+            if path.startswith("/api/announcements/"):
+                ann_id = int(path.split("/")[-1])
+                with get_db() as conn:
+                    conn.execute("DELETE FROM announcements WHERE id = ?", (ann_id,))
+                return self.send_json(200, {"ok": True})
+            if path.startswith("/api/stock-opnames/"):
+                op_id = int(path.split("/")[-1])
+                with get_db() as conn:
+                    conn.execute("DELETE FROM stock_opnames WHERE id = ?", (op_id,))
+                return self.send_json(200, {"ok": True})
             if path.startswith("/api/inventory/"):
                 item_id = int(path.split("/")[-1])
                 with get_db() as conn:
@@ -811,6 +875,7 @@ class BengkelHandler(BaseHTTPRequestHandler):
     def handle_list_submissions(self, query: dict) -> None:
         admin = self.get_current_admin()
         assignment_id = query.get("assignment_id", [""])[0]
+        class_name = (query.get("class_name", [""])[0] or "").strip()
         student_nis = (query.get("nis", [""])[0] or "").strip()
 
         # Public/student can only check their own submissions by NIS, or Admin sees all
@@ -827,6 +892,9 @@ class BengkelHandler(BaseHTTPRequestHandler):
         if assignment_id:
             sql += " AND s.assignment_id = ?"
             params.append(int(assignment_id))
+        if admin and class_name:
+            sql += " AND s.student_class = ?"
+            params.append(class_name)
         if not admin and student_nis:
             sql += " AND s.student_nis = ?"
             params.append(student_nis)
@@ -912,6 +980,124 @@ class BengkelHandler(BaseHTTPRequestHandler):
             conn.execute("UPDATE submissions SET score = ?, feedback = ? WHERE id = ?", (score_val, feedback, sub_id))
             row = conn.execute("SELECT * FROM submissions WHERE id = ?", (sub_id,)).fetchone()
         self.send_json(200, dict(row))
+
+    def handle_list_announcements(self) -> None:
+        with get_db() as conn:
+            rows = conn.execute("SELECT * FROM announcements ORDER BY id DESC").fetchall()
+        self.send_json(200, [dict(r) for r in rows])
+
+    def handle_create_announcement(self) -> None:
+        data = self.parse_json_body()
+        title = (data.get("title") or "").strip()
+        content = (data.get("content") or "").strip()
+        priority = (data.get("priority") or "Penting").strip()
+        if not title or not content:
+            raise ValueError("Judul dan isi info penting wajib diisi.")
+        admin = self.get_current_admin()
+        updated_by = admin["full_name"] if admin else "Admin Bengkel"
+        with get_db() as conn:
+            cur = conn.execute(
+                "INSERT INTO announcements (title, content, priority, updated_by, updated_at) VALUES (?, ?, ?, ?, ?)",
+                (title, content, priority, updated_by, now_iso()),
+            )
+            row = conn.execute("SELECT * FROM announcements WHERE id = ?", (cur.lastrowid,)).fetchone()
+        self.send_json(201, dict(row))
+
+    def handle_update_announcement(self, ann_id: int) -> None:
+        data = self.parse_json_body()
+        admin = self.get_current_admin()
+        updated_by = admin["full_name"] if admin else "Admin Bengkel"
+        with get_db() as conn:
+            existing = conn.execute("SELECT * FROM announcements WHERE id = ?", (ann_id,)).fetchone()
+            if not existing:
+                return self.send_json(404, {"error": "Info penting tidak ditemukan."})
+            conn.execute(
+                "UPDATE announcements SET title = ?, content = ?, priority = ?, updated_by = ?, updated_at = ? WHERE id = ?",
+                (
+                    (data.get("title") or existing["title"]).strip(),
+                    (data.get("content") or existing["content"]).strip(),
+                    (data.get("priority") or existing["priority"]).strip(),
+                    updated_by,
+                    now_iso(),
+                    ann_id,
+                ),
+            )
+            row = conn.execute("SELECT * FROM announcements WHERE id = ?", (ann_id,)).fetchone()
+        self.send_json(200, dict(row))
+
+    def handle_list_stock_opnames(self, query: dict) -> None:
+        month = (query.get("month", [""])[0] or "").strip()
+        sql = """
+            SELECT o.*, i.code AS item_code, i.name AS item_name, i.unit AS item_unit
+            FROM stock_opnames o
+            JOIN inventory i ON i.id = o.inventory_id
+            WHERE 1=1
+        """
+        params: list = []
+        if month:
+            sql += " AND o.opname_month = ?"
+            params.append(month)
+        sql += " ORDER BY o.opname_date DESC, o.id DESC"
+        with get_db() as conn:
+            rows = conn.execute(sql, params).fetchall()
+            records = [dict(r) for r in rows]
+
+            # Monthly summary by inspector
+            sum_sql = """
+                SELECT opname_month, inspector_name,
+                       COUNT(*) AS total_checked,
+                       SUM(CASE WHEN difference = 0 THEN 1 ELSE 0 END) AS matched_count,
+                       SUM(CASE WHEN difference != 0 THEN 1 ELSE 0 END) AS diff_count,
+                       MAX(opname_date) AS last_date
+                FROM stock_opnames
+                WHERE 1=1
+            """
+            sum_params: list = []
+            if month:
+                sum_sql += " AND opname_month = ?"
+                sum_params.append(month)
+            sum_sql += " GROUP BY opname_month, inspector_name ORDER BY opname_month DESC, last_date DESC"
+            summary_rows = conn.execute(sum_sql, sum_params).fetchall()
+
+        self.send_json(200, {"records": records, "monthly_summary": [dict(r) for r in summary_rows]})
+
+    def handle_create_stock_opname(self) -> None:
+        data = self.parse_json_body()
+        inv_id = int(data.get("inventory_id") or 0)
+        inspector_name = (data.get("inspector_name") or "").strip()
+        opname_month = (data.get("opname_month") or now_wib().strftime("%Y-%m")).strip()
+        opname_date = (data.get("opname_date") or now_wib().strftime("%Y-%m-%d")).strip()
+        actual_qty = int(data.get("actual_qty") if data.get("actual_qty") is not None else 0)
+        condition = (data.get("condition") or "Baik").strip()
+        notes = (data.get("notes") or "").strip()
+        sync_inventory = bool(data.get("sync_inventory", False))
+
+        if not inv_id or not inspector_name or not opname_month:
+            raise ValueError("Barang, nama petugas stock opname, dan bulan wajib diisi.")
+
+        with get_db() as conn:
+            item = conn.execute("SELECT * FROM inventory WHERE id = ?", (inv_id,)).fetchone()
+            if not item:
+                raise ValueError("Barang inventaris tidak ditemukan.")
+            system_qty = int(item["quantity"])
+            difference = actual_qty - system_qty
+            cur = conn.execute(
+                """
+                INSERT INTO stock_opnames (
+                    opname_month, opname_date, inspector_name, inventory_id,
+                    system_qty, actual_qty, difference, condition, notes, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (opname_month, opname_date, inspector_name, inv_id, system_qty, actual_qty, difference, condition, notes, now_iso()),
+            )
+            if sync_inventory:
+                conn.execute(
+                    "UPDATE inventory SET quantity = ?, condition = ?, updated_at = ? WHERE id = ?",
+                    (actual_qty, condition, now_iso(), inv_id),
+                )
+            row = conn.execute("SELECT * FROM stock_opnames WHERE id = ?", (cur.lastrowid,)).fetchone()
+        self.send_json(201, dict(row))
 
 
 if __name__ == "__main__":
