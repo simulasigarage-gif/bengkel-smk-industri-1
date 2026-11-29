@@ -1033,7 +1033,7 @@ class BengkelHandler(BaseHTTPRequestHandler):
             "Nilai ketepatan jawaban siswa dibanding soal dan kunci/indikator jawaban benar pada skala 0-100. "
             "Balas HANYA JSON valid dengan format: "
             "{\"score\": <angka 0-100>, \"feedback\": \"<komentar singkat max 2 kalimat>\", "
-            "\"details\": [{\"no\": 1, \"score\": <0-100>, \"reason\": \"<alasan kenapa mendapat nilai tersebut>\"}]}.\n\n"
+            "\"details\": [{\"no\": 1, \"score\": <0-100>, \"similarity_pct\": <0-100>, \"reason\": \"<alasan kenapa mendapat nilai tersebut dan poin yang kurang>\"}]}.\n\n"
             + "\n\n".join(items_text)
         )
         url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={urllib.parse.quote(api_key)}"
@@ -1055,11 +1055,16 @@ class BengkelHandler(BaseHTTPRequestHandler):
             details = []
             for idx, q in enumerate(questions):
                 d = raw_details[idx] if idx < len(raw_details) and isinstance(raw_details[idx], dict) else {}
+                q_sc = int(round(float(d.get("score", score))))
+                sim_pct = int(round(float(d.get("similarity_pct", q_sc))))
                 details.append({
                     "no": idx + 1,
                     "question": q.get("question", ""),
+                    "answer_key": q.get("answer_key", ""),
                     "student_answer": answers[idx] if idx < len(answers) else "",
-                    "score": int(round(float(d.get("score", score)))),
+                    "score": q_sc,
+                    "similarity_pct": sim_pct,
+                    "formula": f"Evaluasi AI Gemini: Tingkat kemiripan & ketepatan makna {sim_pct}% → Skor {q_sc}/100",
                     "reason": str(d.get("reason") or feedback),
                 })
             return score, f"Koreksi Otomatis AI: {feedback}", details
@@ -1072,38 +1077,61 @@ class BengkelHandler(BaseHTTPRequestHandler):
         scores = []
         details = []
         for idx, q in enumerate(questions):
-            key_text = (q.get("answer_key") or "").lower().strip()
+            raw_key = (q.get("answer_key") or "").strip()
+            key_text = raw_key.lower()
             raw_ans = (answers[idx] if idx < len(answers) else "").strip()
             ans_text = raw_ans.lower()
+            matched = []
+            missing = []
+            kw_pct = 0
+            sim_pct = 0
             if not ans_text:
                 q_score = 0
-                reason = "Jawaban kosong (0%)."
+                formula = "Jawaban kosong → Skor 0/100"
+                reason = "Siswa tidak mengisi jawaban (0%)."
             elif not key_text:
                 q_score = 80 if len(ans_text.split()) >= 5 else 50
+                sim_pct = q_score
+                formula = f"Tanpa kunci khusus: dinilai dari kelengkapan ({len(ans_text.split())} kata) → Skor {q_score}/100"
                 reason = f"Dinilai dari kelengkapan jawaban ({len(ans_text.split())} kata)."
             else:
                 key_words = {w for w in re.findall(r"[a-z0-9]{3,}", key_text)}
                 ans_words = {w for w in re.findall(r"[a-z0-9]{3,}", ans_text)}
                 matched = sorted(key_words & ans_words)
+                missing = sorted(key_words - ans_words)
                 keyword_ratio = (len(matched) / len(key_words)) if key_words else 0.0
                 seq_ratio = difflib.SequenceMatcher(None, key_text, ans_text).ratio()
+                kw_pct = int(round(keyword_ratio * 100))
+                sim_pct = int(round(seq_ratio * 100))
                 combined = min(1.0, (0.7 * keyword_ratio) + (0.3 * seq_ratio))
                 q_score = int(round(combined * 100.0))
+                formula = f"Bobot Kata Kunci (70% × {kw_pct}%) + Kemiripan Teks (30% × {sim_pct}%) = {q_score}/100"
                 reason = (
-                    f"Kata kunci terpenuhi: {len(matched)} dari {len(key_words)} "
-                    f"({', '.join(matched[:6]) if matched else 'tidak ada yang cocok'}). "
-                    f"Kemiripan kalimat: {int(round(seq_ratio * 100))}%."
+                    f"Kata kunci cocok: {len(matched)} dari {len(key_words)} ({kw_pct}%). "
+                    f"Kemiripan kalimat (similarity): {sim_pct}%."
                 )
             scores.append(float(q_score))
             details.append({
                 "no": idx + 1,
                 "question": q.get("question", ""),
+                "answer_key": raw_key,
                 "student_answer": raw_ans,
                 "score": q_score,
+                "similarity_pct": sim_pct if key_text else q_score,
+                "keyword_pct": kw_pct,
+                "matched_keywords": matched[:8],
+                "missing_keywords": missing[:8],
+                "formula": formula,
                 "reason": reason,
             })
         final_score = int(round(sum(scores) / len(scores)))
-        return final_score, "Koreksi Otomatis (Rubrik Kesesuaian Kunci Jawaban).", details
+        avg_sim = int(round(sum(d["similarity_pct"] for d in details) / len(details)))
+        score_parts = " + ".join(str(int(s)) for s in scores)
+        fb = (
+            f"Rata-rata skor: ({score_parts}) / {len(scores)} = {final_score}. "
+            f"Rata-rata similarity dengan kunci jawaban: {avg_sim}%."
+        )
+        return final_score, fb, details
 
     def auto_grade_submission(self, conn: sqlite3.Connection, task: sqlite3.Row, answers: list) -> tuple[int | None, str, str, list]:
         if task["grading_mode"] != "auto":
@@ -1130,10 +1158,13 @@ class BengkelHandler(BaseHTTPRequestHandler):
                     "correct_answer": correct,
                     "is_correct": is_ok,
                     "score": 100 if is_ok else 0,
+                    "similarity_pct": 100 if is_ok else 0,
+                    "formula": f"{'Cocok tepat' if is_ok else 'Tidak cocok'} dengan kunci ({correct}) → +{max_pts if is_ok else 0} dari {max_pts} poin",
                     "reason": f"Benar (+{max_pts} poin)." if is_ok else f"Salah (memilih {ans or '-'}, seharusnya {correct}).",
                 })
             score = int(round((correct_count / len(questions)) * 100))
-            return score, f"Koreksi Otomatis PG: {correct_count} dari {len(questions)} soal benar.", "auto_graded", details
+            fb = f"Benar {correct_count} dari {len(questions)} soal → ({correct_count}/{len(questions)}) × 100 = {score}."
+            return score, fb, "auto_graded", details
 
         if task["task_type"] == "essay" and questions:
             api_key = self.get_gemini_api_key(conn)
