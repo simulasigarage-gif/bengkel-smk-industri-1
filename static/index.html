@@ -1,0 +1,509 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Bengkel Sekolah — SMK INDUSTRI NASIONAL 1</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <div class="brand">
+        <div class="brand-badge">SMK</div>
+        <div>
+          <h1>SMK INDUSTRI NASIONAL 1</h1>
+          <p>Sistem Informasi &amp; Manajemen Bengkel Sekolah</p>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <span id="roleBadge" class="role-pill role-public">Mode Siswa / Publik</span>
+        <button id="btnLoginModal" class="btn btn-amber">Login Admin</button>
+        <button id="btnLogout" class="btn btn-outline hidden">Keluar Admin</button>
+      </div>
+    </div>
+  </header>
+
+  <nav class="nav-bar">
+    <div class="container nav-tabs" id="mainNav">
+      <button class="nav-tab active" data-tab="dashboard">Dashboard</button>
+      <button class="nav-tab" data-tab="inventory">Inventaris Bengkel</button>
+      <button class="nav-tab" data-tab="documents">Dokumen Administrasi</button>
+      <button class="nav-tab" data-tab="assignments">Tugas &amp; Soal (GDrive / GForm)</button>
+    </div>
+  </nav>
+
+  <main class="container main-content">
+    <div id="toast" class="toast hidden"></div>
+
+    <!-- DASHBOARD -->
+    <section id="tab-dashboard" class="tab-panel active">
+      <div class="section-head">
+        <div>
+          <h2>Ringkasan Bengkel Sekolah</h2>
+          <p class="muted">Pantau kondisi inventaris, arsip dokumen administrasi, dan jadwal jatuh tempo tugas praktik.</p>
+        </div>
+        <span id="serverClock" class="clock-chip"></span>
+      </div>
+
+      <div class="stats-grid" id="statsGrid"></div>
+
+      <div class="card mt-20">
+        <div class="card-header">
+          <h3>Tugas &amp; Soal Jatuh Tempo Terdekat</h3>
+          <button class="btn btn-sm btn-primary" onclick="switchTab('assignments')">Lihat Semua Tugas</button>
+        </div>
+        <div id="upcomingList" class="upcoming-list"></div>
+      </div>
+    </section>
+
+    <!-- INVENTARIS -->
+    <section id="tab-inventory" class="tab-panel">
+      <div class="section-head">
+        <div>
+          <h2>Inventaris Barang Bengkel</h2>
+          <p class="muted">Kelola data alat, mesin, bahan praktik, serta catatan peminjaman bengkel.</p>
+        </div>
+        <div class="btn-group">
+          <button class="btn btn-amber admin-only hidden" onclick="openInventoryModal()">+ Tambah Barang</button>
+          <button class="btn btn-primary admin-only hidden" onclick="openLoanModal()">+ Catat Peminjaman</button>
+        </div>
+      </div>
+
+      <div class="subtabs">
+        <button class="subtab active" data-subtab="inv-items" onclick="switchSubtab('inventory', 'inv-items', this)">Daftar Barang</button>
+        <button class="subtab" data-subtab="inv-loans" onclick="switchSubtab('inventory', 'inv-loans', this)">Peminjaman Alat</button>
+      </div>
+
+      <div id="sub-inv-items" class="subtab-panel active">
+        <div class="toolbar">
+          <input type="search" id="invSearch" placeholder="Cari kode, nama barang, atau lokasi..." oninput="loadInventory()" />
+          <select id="invCategoryFilter" onchange="loadInventory()">
+            <option value="">Semua Kategori</option>
+            <option value="Alat Tangan">Alat Tangan</option>
+            <option value="Alat Ukur">Alat Ukur</option>
+            <option value="Mesin Bengkel">Mesin Bengkel</option>
+            <option value="Peralatan Utama">Peralatan Utama</option>
+            <option value="Bahan Praktik">Bahan Praktik</option>
+          </select>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Kode</th>
+                <th>Nama Barang</th>
+                <th>Kategori</th>
+                <th>Stok</th>
+                <th>Kondisi</th>
+                <th>Lokasi</th>
+                <th class="admin-only hidden">Aksi</th>
+              </tr>
+            </thead>
+            <tbody id="inventoryTableBody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div id="sub-inv-loans" class="subtab-panel">
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Peminjam</th>
+                <th>Kelas</th>
+                <th>Barang</th>
+                <th>Jumlah</th>
+                <th>Tgl Pinjam</th>
+                <th>Status</th>
+                <th class="admin-only hidden">Aksi</th>
+              </tr>
+            </thead>
+            <tbody id="loansTableBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- DOKUMEN ADMINISTRASI -->
+    <section id="tab-documents" class="tab-panel">
+      <div class="section-head">
+        <div>
+          <h2>Penyimpanan Dokumen Administrasi</h2>
+          <p class="muted">Arsip digital SOP bengkel, jadwal praktik, berita acara, dan dokumen administrasi sekolah.</p>
+        </div>
+        <button class="btn btn-amber admin-only hidden" onclick="openDocumentModal()">+ Unggah Dokumen</button>
+      </div>
+
+      <div class="toolbar">
+        <input type="search" id="docSearch" placeholder="Cari judul atau deskripsi dokumen..." oninput="loadDocuments()" />
+        <select id="docCategoryFilter" onchange="loadDocuments()">
+          <option value="">Semua Kategori</option>
+          <option value="SOP Bengkel">SOP Bengkel</option>
+          <option value="Jadwal Praktik">Jadwal Praktik</option>
+          <option value="Administrasi">Administrasi</option>
+          <option value="Laporan Inventaris">Laporan Inventaris</option>
+          <option value="Lainnya">Lainnya</option>
+        </select>
+      </div>
+
+      <div id="documentsGrid" class="cards-grid"></div>
+    </section>
+
+    <!-- TUGAS & SOAL -->
+    <section id="tab-assignments" class="tab-panel">
+      <div class="section-head">
+        <div>
+          <h2>Pemberian Soal &amp; Pengumpulan Tugas</h2>
+          <p class="muted">Terintegrasi dengan Google Drive, Google Form, upload file langsung, serta batas waktu jatuh tempo.</p>
+        </div>
+        <button class="btn btn-amber admin-only hidden" onclick="openAssignmentModal()">+ Buat Tugas / Soal</button>
+      </div>
+
+      <div class="subtabs">
+        <button class="subtab active" data-subtab="task-list" onclick="switchSubtab('assignments', 'task-list', this)">Daftar Tugas &amp; Soal</button>
+        <button class="subtab" data-subtab="task-subs" onclick="switchSubtab('assignments', 'task-subs', this)">Rekap Pengumpulan &amp; Nilai</button>
+      </div>
+
+      <div id="sub-task-list" class="subtab-panel active">
+        <div id="assignmentsGrid" class="cards-grid"></div>
+      </div>
+
+      <div id="sub-task-subs" class="subtab-panel">
+        <div class="toolbar" id="subsFilterBar">
+          <div id="studentNisBox" class="nis-search">
+            <input type="text" id="nisLookupInput" placeholder="Masukkan NIS Anda untuk cek status & nilai..." />
+            <button class="btn btn-primary" onclick="loadSubmissions()">Cek Tugas Saya</button>
+          </div>
+          <select id="adminSubTaskFilter" class="admin-only hidden" onchange="loadSubmissions()">
+            <option value="">Semua Tugas</option>
+          </select>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Siswa</th>
+                <th>Tugas</th>
+                <th>Lampiran / Link</th>
+                <th>Waktu Kumpul</th>
+                <th>Status Waktu</th>
+                <th>Nilai &amp; Catatan</th>
+                <th class="admin-only hidden">Aksi</th>
+              </tr>
+            </thead>
+            <tbody id="submissionsTableBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- MODAL LOGIN ADMIN -->
+  <div id="loginModal" class="modal hidden">
+    <div class="modal-card modal-sm">
+      <div class="modal-head">
+        <h3>Login Khusus Admin Bengkel</h3>
+        <button class="close-btn" onclick="closeModal('loginModal')">&times;</button>
+      </div>
+      <form id="loginForm" onsubmit="submitLogin(event)">
+        <div class="form-group">
+          <label>Username Admin</label>
+          <input type="text" id="loginUsername" required placeholder="Masukkan username" />
+        </div>
+        <div class="form-group">
+          <label>Password</label>
+          <input type="password" id="loginPassword" required placeholder="Masukkan password" />
+        </div>
+        <p class="hint">Khusus Guru / Kepala Bengkel SMK INDUSTRI NASIONAL 1.</p>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-outline" onclick="closeModal('loginModal')">Batal</button>
+          <button type="submit" class="btn btn-primary">Masuk Admin</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL INVENTARIS -->
+  <div id="inventoryModal" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3 id="inventoryModalTitle">Tambah Barang Inventaris</h3>
+        <button class="close-btn" onclick="closeModal('inventoryModal')">&times;</button>
+      </div>
+      <form id="inventoryForm" onsubmit="submitInventory(event)">
+        <input type="hidden" id="invId" />
+        <div class="form-row">
+          <div class="form-group">
+            <label>Kode Barang *</label>
+            <input type="text" id="invCode" required placeholder="Contoh: BRG-005" />
+          </div>
+          <div class="form-group">
+            <label>Kategori *</label>
+            <select id="invCategory">
+              <option value="Alat Tangan">Alat Tangan</option>
+              <option value="Alat Ukur">Alat Ukur</option>
+              <option value="Mesin Bengkel">Mesin Bengkel</option>
+              <option value="Peralatan Utama">Peralatan Utama</option>
+              <option value="Bahan Praktik">Bahan Praktik</option>
+            </select>
+          </div>
+        </div>
+        <div class="form-group">
+          <label>Nama Barang *</label>
+          <input type="text" id="invName" required placeholder="Contoh: Kunci Torsi 1/2 Inch" />
+        </div>
+        <div class="form-row">
+          <div class="form-group">
+            <label>Jumlah Stok *</label>
+            <input type="number" id="invQty" min="0" required value="1" />
+          </div>
+          <div class="form-group">
+            <label>Satuan</label>
+            <input type="text" id="invUnit" value="Unit" placeholder="Unit / Set / Pcs" />
+          </div>
+          <div class="form-group">
+            <label>Kondisi</label>
+            <select id="invCondition">
+              <option value="Baik">Baik</option>
+              <option value="Perlu Perbaikan">Perlu Perbaikan</option>
+              <option value="Rusak">Rusak</option>
+            </select>
+          </div>
+        </div>
+        <div class="form-group">
+          <label>Lokasi Penyimpanan</label>
+          <input type="text" id="invLocation" placeholder="Contoh: Lemari Alat A2" />
+        </div>
+        <div class="form-group">
+          <label>Catatan</label>
+          <textarea id="invNotes" rows="2" placeholder="Keterangan tambahan..."></textarea>
+        </div>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-outline" onclick="closeModal('inventoryModal')">Batal</button>
+          <button type="submit" class="btn btn-primary">Simpan Barang</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL PEMINJAMAN -->
+  <div id="loanModal" class="modal hidden">
+    <div class="modal-card modal-sm">
+      <div class="modal-head">
+        <h3>Catat Peminjaman Alat</h3>
+        <button class="close-btn" onclick="closeModal('loanModal')">&times;</button>
+      </div>
+      <form id="loanForm" onsubmit="submitLoan(event)">
+        <div class="form-group">
+          <label>Pilih Barang *</label>
+          <select id="loanInventoryId" required></select>
+        </div>
+        <div class="form-row">
+          <div class="form-group">
+            <label>Nama Peminjam *</label>
+            <input type="text" id="loanBorrower" required placeholder="Nama siswa / guru" />
+          </div>
+          <div class="form-group">
+            <label>Kelas *</label>
+            <input type="text" id="loanClass" required placeholder="Contoh: XI TKR 1" />
+          </div>
+        </div>
+        <div class="form-group">
+          <label>Jumlah Pinjam *</label>
+          <input type="number" id="loanQty" min="1" value="1" required />
+        </div>
+        <div class="form-group">
+          <label>Catatan</label>
+          <input type="text" id="loanNotes" placeholder="Keperluan praktik..." />
+        </div>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-outline" onclick="closeModal('loanModal')">Batal</button>
+          <button type="submit" class="btn btn-primary">Simpan Peminjaman</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL DOKUMEN -->
+  <div id="documentModal" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3>Unggah Dokumen Administrasi</h3>
+        <button class="close-btn" onclick="closeModal('documentModal')">&times;</button>
+      </div>
+      <form id="documentForm" onsubmit="submitDocument(event)">
+        <div class="form-group">
+          <label>Judul Dokumen *</label>
+          <input type="text" id="docTitle" required placeholder="Contoh: SOP Penggunaan Mesin Bubut" />
+        </div>
+        <div class="form-group">
+          <label>Kategori *</label>
+          <select id="docCategory">
+            <option value="SOP Bengkel">SOP Bengkel</option>
+            <option value="Jadwal Praktik">Jadwal Praktik</option>
+            <option value="Administrasi">Administrasi</option>
+            <option value="Laporan Inventaris">Laporan Inventaris</option>
+            <option value="Lainnya">Lainnya</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <label>Upload File (PDF, Word, Excel, Gambar)</label>
+          <input type="file" id="docFile" />
+        </div>
+        <div class="form-group">
+          <label>Atau Link Google Drive Dokumen</label>
+          <input type="url" id="docGdrive" placeholder="https://drive.google.com/..." />
+        </div>
+        <div class="form-group">
+          <label>Deskripsi</label>
+          <textarea id="docDesc" rows="2" placeholder="Keterangan singkat dokumen..."></textarea>
+        </div>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-outline" onclick="closeModal('documentModal')">Batal</button>
+          <button type="submit" class="btn btn-primary">Simpan Dokumen</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL BUAT / EDIT TUGAS -->
+  <div id="assignmentModal" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3 id="assignmentModalTitle">Buat Tugas / Soal Baru</h3>
+        <button class="close-btn" onclick="closeModal('assignmentModal')">&times;</button>
+      </div>
+      <form id="assignmentForm" onsubmit="submitAssignment(event)">
+        <input type="hidden" id="taskId" />
+        <div class="form-group">
+          <label>Judul Tugas / Soal *</label>
+          <input type="text" id="taskTitle" required placeholder="Contoh: Job Sheet 02 - Tune Up Mesin" />
+        </div>
+        <div class="form-row">
+          <div class="form-group">
+            <label>Mata Pelajaran / Kompetensi *</label>
+            <input type="text" id="taskSubject" required placeholder="Contoh: Pemeliharaan Mesin" />
+          </div>
+          <div class="form-group">
+            <label>Target Kelas *</label>
+            <input type="text" id="taskClass" required placeholder="Contoh: XI TKR 1 &amp; 2" />
+          </div>
+        </div>
+        <div class="form-group">
+          <label>Instruksi / Deskripsi Tugas</label>
+          <textarea id="taskDesc" rows="3" placeholder="Jelaskan langkah pengerjaan soal..."></textarea>
+        </div>
+        <div class="form-row">
+          <div class="form-group">
+            <label>Link Google Drive (Materi / Soal)</label>
+            <input type="url" id="taskGdrive" placeholder="https://drive.google.com/..." />
+          </div>
+          <div class="form-group">
+            <label>Link Google Form (Soal / Kuis)</label>
+            <input type="url" id="taskGform" placeholder="https://docs.google.com/forms/..." />
+          </div>
+        </div>
+        <div class="form-group" id="taskFileGroup">
+          <label>Lampiran File Tambahan (Opsional)</label>
+          <input type="file" id="taskFile" />
+        </div>
+        <div class="form-row">
+          <div class="form-group">
+            <label>Waktu Jatuh Tempo (Deadline) *</label>
+            <input type="datetime-local" id="taskDueDate" required />
+          </div>
+          <div class="form-group checkbox-group">
+            <label class="checkbox-label">
+              <input type="checkbox" id="taskAllowLate" checked />
+              Izinkan pengumpulan terlambat (ditandai Terlambat)
+            </label>
+          </div>
+        </div>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-outline" onclick="closeModal('assignmentModal')">Batal</button>
+          <button type="submit" class="btn btn-primary">Simpan Tugas</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL PENGUMPULAN TUGAS SISWA -->
+  <div id="submissionModal" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3>Kumpulkan Tugas</h3>
+        <button class="close-btn" onclick="closeModal('submissionModal')">&times;</button>
+      </div>
+      <form id="submissionForm" onsubmit="submitStudentTask(event)">
+        <input type="hidden" id="subAssignmentId" />
+        <div id="subTaskBanner" class="banner-info"></div>
+        <div class="form-row">
+          <div class="form-group">
+            <label>Nama Lengkap Siswa *</label>
+            <input type="text" id="subStudentName" required placeholder="Nama lengkap" />
+          </div>
+          <div class="form-group">
+            <label>NIS *</label>
+            <input type="text" id="subStudentNis" required placeholder="Nomor Induk Siswa" />
+          </div>
+          <div class="form-group">
+            <label>Kelas *</label>
+            <input type="text" id="subStudentClass" required placeholder="Contoh: XI TKR 1" />
+          </div>
+        </div>
+        <div class="form-group">
+          <label>Upload File Hasil Tugas (PDF, Word, Foto, ZIP)</label>
+          <input type="file" id="subFile" />
+        </div>
+        <div class="form-group">
+          <label>Atau Link Google Drive Hasil Tugas</label>
+          <input type="url" id="subGdrive" placeholder="https://drive.google.com/..." />
+        </div>
+        <div class="form-group">
+          <label class="checkbox-label">
+            <input type="checkbox" id="subGformConfirmed" />
+            Saya sudah mengisi &amp; mengirim jawaban melalui Google Form pada tugas ini
+          </label>
+        </div>
+        <div class="form-group">
+          <label>Catatan untuk Guru (Opsional)</label>
+          <textarea id="subNotes" rows="2" placeholder="Catatan tambahan..."></textarea>
+        </div>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-outline" onclick="closeModal('submissionModal')">Batal</button>
+          <button type="submit" class="btn btn-primary">Kirim Tugas</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL PENILAIAN ADMIN -->
+  <div id="gradeModal" class="modal hidden">
+    <div class="modal-card modal-sm">
+      <div class="modal-head">
+        <h3>Beri Nilai Tugas</h3>
+        <button class="close-btn" onclick="closeModal('gradeModal')">&times;</button>
+      </div>
+      <form id="gradeForm" onsubmit="submitGrade(event)">
+        <input type="hidden" id="gradeSubId" />
+        <p id="gradeStudentInfo" class="muted mb-12"></p>
+        <div class="form-group">
+          <label>Nilai (0 - 100)</label>
+          <input type="number" id="gradeScore" min="0" max="100" required />
+        </div>
+        <div class="form-group">
+          <label>Catatan / Feedback Guru</label>
+          <textarea id="gradeFeedback" rows="3" placeholder="Masukkan catatan evaluasi..."></textarea>
+        </div>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-outline" onclick="closeModal('gradeModal')">Batal</button>
+          <button type="submit" class="btn btn-primary">Simpan Nilai</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
