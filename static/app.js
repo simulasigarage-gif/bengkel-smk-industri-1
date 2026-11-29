@@ -160,11 +160,12 @@ async function loadBranding() {
     const res = await api("/api/branding");
     const box = document.getElementById("brandLogoBox");
     if (!box) return;
-    const logoSrc = res.logo_url || "/static/logo.jpg";
+    const logoSrc = res.logo_url || "/static/logo.png";
     box.style.background = "transparent";
     box.style.padding = "0";
     box.style.width = "auto";
-    box.innerHTML = `<img src="${escapeHtml(logoSrc)}" alt="Logo TbsmPride" style="height:48px;width:auto;max-width:120px;object-fit:contain;border-radius:8px;background:#fff;padding:3px 6px" />`;
+    box.style.height = "auto";
+    box.innerHTML = `<img src="${escapeHtml(logoSrc)}" alt="Logo TbsmPride" style="height:76px;width:auto;max-width:170px;object-fit:contain;filter:drop-shadow(0 0 3px rgba(255,255,255,0.7))" />`;
   } catch {
     // ignore
   }
