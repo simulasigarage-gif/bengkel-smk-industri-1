@@ -2120,6 +2120,9 @@ async function logoutAdmin() {
   state.admin = null;
   applyAuthUI();
   showToast("Anda telah keluar dari mode Admin.");
+  if (document.getElementById("tab-documents")?.classList.contains("active")) {
+    switchTab("dashboard");
+  }
   loadStudents();
   loadSidangList();
   loadInventory();
