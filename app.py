@@ -1999,34 +1999,105 @@ class BengkelHandler(BaseHTTPRequestHandler):
         self.send_json(201, dict(row))
 
     # --- SIDANG KOMPREHENSIF (KHUSUS KELAS XII) ---
+    def _parse_pdf_cmap(self, raw_stream: bytes, cmap: dict[str, str]) -> None:
+        text = raw_stream.decode("latin-1", errors="ignore")
+        # Parse beginbfchar ... endbfchar
+        for block in re.finditer(r"beginbfchar(.*?)endbfchar", text, re.DOTALL):
+            for m in re.finditer(r"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>", block.group(1)):
+                src = m.group(1).upper()
+                dst_hex = m.group(2)
+                try:
+                    cmap[src] = bytes.fromhex(dst_hex).decode("utf-16-be", errors="ignore")
+                except Exception:
+                    pass
+        # Parse beginbfrange ... endbfrange
+        for block in re.finditer(r"beginbfrange(.*?)endbfrange", text, re.DOTALL):
+            for m in re.finditer(r"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>", block.group(1)):
+                start_i = int(m.group(1), 16)
+                end_i = int(m.group(2), 16)
+                dst_i = int(m.group(3), 16)
+                width = len(m.group(1))
+                for offset in range(min(512, end_i - start_i + 1)):
+                    src_hex = f"{start_i + offset:0{width}X}"
+                    cmap[src_hex] = chr(dst_i + offset)
+
+    def _decode_pdf_hex(self, hex_str: str, cmap: dict[str, str]) -> str:
+        clean = re.sub(r"\s+", "", hex_str).upper()
+        if not clean:
+            return ""
+        if cmap:
+            # Try 4-hex-digit (2-byte CID) then 2-hex-digit (1-byte)
+            out = []
+            step = 4 if len(clean) % 4 == 0 and any(len(k) == 4 for k in cmap) else 2
+            for i in range(0, len(clean) - step + 1, step):
+                code = clean[i:i + step]
+                if code in cmap:
+                    out.append(cmap[code])
+                elif step == 4 and code[:2] in cmap:
+                    out.append(cmap[code[:2]])
+                else:
+                    try:
+                        val = int(code, 16)
+                        if 32 <= val <= 126:
+                            out.append(chr(val))
+                    except ValueError:
+                        pass
+            joined = "".join(out)
+            if joined:
+                return joined
+        try:
+            raw = bytes.fromhex(clean)
+            if len(raw) >= 2 and raw[:2] == b"\xfe\xff":
+                return raw[2:].decode("utf-16-be", errors="ignore")
+            if len(raw) % 2 == 0 and raw[0:1] == b"\x00":
+                return raw.decode("utf-16-be", errors="ignore")
+            return raw.decode("latin-1", errors="ignore")
+        except Exception:
+            return ""
+
     def extract_pdf_text(self, pdf_bytes: bytes) -> str:
-        chunks: list[str] = []
-        # Extract text from uncompressed or FlateDecode PDF streams
+        streams: list[bytes] = []
+        cmap: dict[str, str] = {}
         for m in re.finditer(rb"stream\r?\n(.*?)\r?\nendstream", pdf_bytes, re.DOTALL):
             stream_data = m.group(1)
-            raw_text = b""
             try:
-                raw_text = zlib.decompress(stream_data)
+                decompressed = zlib.decompress(stream_data)
             except Exception:
-                raw_text = stream_data
-            # Extract PDF literal strings (...) inside Tj / TJ operators
-            for lit in re.finditer(rb"\(([^()\\]*(?:\\.[^()\\]*)*)\)", raw_text):
-                s = lit.group(1).replace(rb"\(", b"(").replace(rb"\)", b")").replace(rb"\\", b"\\")
-                decoded = s.decode("latin-1", errors="ignore")
-                if any(ch.isalpha() for ch in decoded):
-                    chunks.append(decoded)
-        text = " ".join(chunks)
+                decompressed = stream_data
+            if b"begincmap" in decompressed or b"/CIDInit" in decompressed:
+                self._parse_pdf_cmap(decompressed, cmap)
+                continue
+            streams.append(decompressed)
+
+        chunks: list[str] = []
+        for raw_text in streams:
+            # Skip font/metadata streams
+            if any(marker in raw_text for marker in (b"/Registry", b"/Ordering", b"Adobe", b"UCS", b"/CMapName")):
+                if b"BT" not in raw_text:
+                    continue
+
+            # Extract inside BT ... ET text objects
+            bt_blocks = re.findall(rb"BT(.*?)ET", raw_text, re.DOTALL)
+            targets = bt_blocks if bt_blocks else ([raw_text] if (b"Tj" in raw_text or b"TJ" in raw_text) else [])
+            for block in targets:
+                # Tokenize literal (...) and hex <...> strings in order
+                for tok in re.finditer(rb"\(([^()\\]*(?:\\.[^()\\]*)*)\)|<([0-9A-Fa-f\s]+)>", block):
+                    if tok.group(1) is not None:
+                        s = tok.group(1).replace(rb"\(", b"(").replace(rb"\)", b")").replace(rb"\\", b"\\")
+                        decoded = s.decode("latin-1", errors="ignore")
+                        if decoded:
+                            chunks.append(decoded)
+                    elif tok.group(2) is not None:
+                        decoded = self._decode_pdf_hex(tok.group(2).decode("ascii", errors="ignore"), cmap)
+                        if decoded:
+                            chunks.append(decoded)
+                chunks.append(" ")
+
+        text = "".join(chunks)
         text = re.sub(r"\s+", " ", text).strip()
-        if len(text) < 30:
-            # Fallback: extract readable ASCII sentences from raw bytes
-            ascii_runs = re.findall(rb"[A-Za-z0-9 ,.;:!?()\-]{12,}", pdf_bytes)
-            filtered = [
-                r.decode("latin-1", errors="ignore")
-                for r in ascii_runs
-                if not any(k in r for k in (b"obj", b"endobj", b"FlateDecode", b"FontDescriptor", b"MediaBox", b"Type/"))
-            ]
-            text = " ".join(filtered)
-            text = re.sub(r"\s+", " ", text).strip()
+        # Strip any accidental PDF header/CMap keywords
+        text = re.sub(r"\b(Adobe|UCS|CIDInit|Identity-H|Identity)\b", "", text).strip()
+        text = re.sub(r"\s+", " ", text).strip()
         return text
 
     def analyze_ai_and_plagiarism(self, conn: sqlite3.Connection, text: str, current_nis: str = "") -> dict:
