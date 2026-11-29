@@ -131,6 +131,7 @@ function switchTab(tabName) {
   if (tabName === "inventory") {
     loadInventory();
     loadLoans();
+    loadStockOpnames();
   }
   if (tabName === "documents") loadDocuments();
   if (tabName === "assignments") {
@@ -147,8 +148,91 @@ function switchSubtab(section, targetId, btn) {
   document.getElementById(`sub-${targetId}`).classList.add("active");
 }
 
-// --- DASHBOARD ---
+// --- DASHBOARD & INFO PENTING ---
+async function loadAnnouncements() {
+  const rows = await api("/api/announcements");
+  const container = document.getElementById("announcementsList");
+  if (!rows.length) {
+    container.innerHTML = `<p class="muted">Belum ada info penting saat ini.</p>`;
+    return;
+  }
+  container.innerHTML = rows
+    .map((a) => {
+      const badgeCls =
+        a.priority === "Penting" ? "badge-red" : a.priority === "Peringatan" ? "badge-amber" : "badge-blue";
+      return `
+        <div class="upcoming-row" style="align-items:flex-start">
+          <div style="flex:1">
+            <div class="badges" style="margin-bottom:6px">
+              <span class="badge ${badgeCls}">${escapeHtml(a.priority)}</span>
+              <span class="badge">${formatDateTime(a.updated_at)}</span>
+            </div>
+            <strong>${escapeHtml(a.title)}</strong>
+            <p class="muted" style="margin-top:4px">${escapeHtml(a.content)}</p>
+          </div>
+          <div class="btn-group admin-only ${state.isAdmin ? "" : "hidden"}">
+            <button class="btn btn-sm btn-outline" onclick='openAnnouncementModal(${JSON.stringify(a)})'>Edit</button>
+            <button class="btn btn-sm btn-red" onclick="deleteAnnouncement(${a.id})">Hapus</button>
+          </div>
+        </div>
+      `;
+    })
+    .join("");
+}
+
+function openAnnouncementModal(ann = null) {
+  document.getElementById("annId").value = ann ? ann.id : "";
+  document.getElementById("announcementModalTitle").textContent = ann ? "Edit Info Penting" : "Tambah Info Penting";
+  document.getElementById("annTitle").value = ann ? ann.title : "";
+  document.getElementById("annPriority").value = ann ? ann.priority : "Penting";
+  document.getElementById("annContent").value = ann ? ann.content : "";
+  openModal("announcementModal");
+}
+
+async function submitAnnouncement(e) {
+  e.preventDefault();
+  const id = document.getElementById("annId").value;
+  const payload = {
+    title: document.getElementById("annTitle").value,
+    priority: document.getElementById("annPriority").value,
+    content: document.getElementById("annContent").value,
+  };
+  try {
+    if (id) {
+      await api(`/api/announcements/${id}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      showToast("Info penting diperbarui.");
+    } else {
+      await api("/api/announcements", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      showToast("Info penting diterbitkan.");
+    }
+    closeModal("announcementModal");
+    loadAnnouncements();
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
+async function deleteAnnouncement(id) {
+  if (!confirm("Yakin ingin menghapus info penting ini?")) return;
+  try {
+    await api(`/api/announcements/${id}`, { method: "DELETE" });
+    showToast("Info penting dihapus.");
+    loadAnnouncements();
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
 async function loadDashboard() {
+  await loadAnnouncements();
   const data = await api("/api/dashboard");
   const s = data.stats;
   document.getElementById("statsGrid").innerHTML = `
@@ -614,18 +698,32 @@ async function loadSubmissions() {
   const tbody = document.getElementById("submissionsTableBody");
   const nis = document.getElementById("nisLookupInput").value.trim();
   const taskId = document.getElementById("adminSubTaskFilter").value;
+  const classFilter = document.getElementById("adminSubClassFilter").value;
+  const summaryEl = document.getElementById("adminClassSummary");
 
   if (!state.isAdmin && !nis) {
     tbody.innerHTML = `<tr><td colspan="7" class="muted">Masukkan NIS Anda di atas lalu klik "Cek Tugas Saya" untuk melihat status pengumpulan dan nilai.</td></tr>`;
+    summaryEl.innerHTML = "";
     return;
   }
 
   let url = "/api/submissions?";
   if (state.isAdmin && taskId) url += `assignment_id=${encodeURIComponent(taskId)}&`;
+  if (state.isAdmin && classFilter) url += `class_name=${encodeURIComponent(classFilter)}&`;
   if (!state.isAdmin && nis) url += `nis=${encodeURIComponent(nis)}`;
 
   try {
     const rows = await api(url);
+    if (state.isAdmin) {
+      const classes = ["X TBSM 1", "X TBSM 2", "XI TBSM 1", "XI TBSM 2", "XII TBSM 1", "XII TBSM 2"];
+      const counts = {};
+      rows.forEach((r) => {
+        counts[r.student_class] = (counts[r.student_class] || 0) + 1;
+      });
+      summaryEl.innerHTML = classes
+        .map((c) => `<span class="badge ${classFilter === c ? "badge-blue" : ""}">${c}: ${counts[c] || 0}</span>`)
+        .join("");
+    }
     if (!rows.length) {
       tbody.innerHTML = `<tr><td colspan="7" class="muted">Belum ada data pengumpulan tugas.</td></tr>`;
       return;
@@ -691,6 +789,131 @@ async function submitGrade(e) {
   }
 }
 
+// --- STOCK OPNAME & REKAP BULANAN ---
+async function loadStockOpnames() {
+  const monthInput = document.getElementById("opnameMonthFilter");
+  const month = monthInput ? monthInput.value : "";
+  const url = month ? `/api/stock-opnames?month=${encodeURIComponent(month)}` : "/api/stock-opnames";
+  const data = await api(url);
+
+  const sumBody = document.getElementById("opnameSummaryBody");
+  if (!data.monthly_summary.length) {
+    sumBody.innerHTML = `<tr><td colspan="6" class="muted">Belum ada rekap stock opname pada bulan ini.</td></tr>`;
+  } else {
+    sumBody.innerHTML = data.monthly_summary
+      .map(
+        (s) => `
+      <tr>
+        <td><strong>${escapeHtml(s.opname_month)}</strong></td>
+        <td><strong>${escapeHtml(s.inspector_name)}</strong></td>
+        <td>${escapeHtml(s.last_date)}</td>
+        <td>${s.total_checked} barang</td>
+        <td><span class="badge badge-green">${s.matched_count} sesuai</span></td>
+        <td><span class="badge ${s.diff_count > 0 ? "badge-red" : "badge-green"}">${s.diff_count} selisih</span></td>
+      </tr>
+    `
+      )
+      .join("");
+  }
+
+  const tbody = document.getElementById("opnameTableBody");
+  if (!data.records.length) {
+    tbody.innerHTML = `<tr><td colspan="9" class="muted">Belum ada catatan stock opname.</td></tr>`;
+    return;
+  }
+  tbody.innerHTML = data.records
+    .map((r) => {
+      const diffCls = r.difference === 0 ? "badge-green" : "badge-red";
+      const diffText = r.difference > 0 ? `+${r.difference}` : `${r.difference}`;
+      return `
+        <tr>
+          <td>${escapeHtml(r.opname_date)}<div class="muted" style="font-size:11.5px">Bulan: ${escapeHtml(r.opname_month)}</div></td>
+          <td><strong>${escapeHtml(r.inspector_name)}</strong></td>
+          <td>${escapeHtml(r.item_code)} — ${escapeHtml(r.item_name)}</td>
+          <td>${r.system_qty} ${escapeHtml(r.item_unit)}</td>
+          <td><strong>${r.actual_qty} ${escapeHtml(r.item_unit)}</strong></td>
+          <td><span class="badge ${diffCls}">${diffText}</span></td>
+          <td>${escapeHtml(r.condition)}</td>
+          <td>${escapeHtml(r.notes || "-")}</td>
+          <td class="admin-only ${state.isAdmin ? "" : "hidden"}">
+            <button class="btn btn-sm btn-red" onclick="deleteOpname(${r.id})">Hapus</button>
+          </td>
+        </tr>
+      `;
+    })
+    .join("");
+}
+
+function openOpnameModal() {
+  if (!state.inventory.length) {
+    showToast("Data barang inventaris masih kosong.", true);
+    return;
+  }
+  const now = new Date();
+  const ym = now.toISOString().slice(0, 7);
+  const ymd = now.toISOString().slice(0, 10);
+  document.getElementById("opnameForm").reset();
+  document.getElementById("opMonth").value = ym;
+  document.getElementById("opDate").value = ymd;
+  document.getElementById("opInspector").value = state.admin?.full_name || "";
+  document.getElementById("opSyncInventory").checked = true;
+
+  const sel = document.getElementById("opInventoryId");
+  sel.innerHTML = state.inventory
+    .map((i) => `<option value="${i.id}">${escapeHtml(i.code)} - ${escapeHtml(i.name)} (Stok: ${i.quantity})</option>`)
+    .join("");
+  onOpnameItemChange();
+  openModal("opnameModal");
+}
+
+function onOpnameItemChange() {
+  const id = Number(document.getElementById("opInventoryId").value);
+  const item = state.inventory.find((i) => i.id === id);
+  if (item) {
+    document.getElementById("opSystemQty").value = item.quantity;
+    document.getElementById("opActualQty").value = item.quantity;
+    document.getElementById("opCondition").value = item.condition;
+  }
+}
+
+async function submitOpname(e) {
+  e.preventDefault();
+  try {
+    await api("/api/stock-opnames", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        opname_month: document.getElementById("opMonth").value,
+        opname_date: document.getElementById("opDate").value,
+        inspector_name: document.getElementById("opInspector").value,
+        inventory_id: Number(document.getElementById("opInventoryId").value),
+        actual_qty: Number(document.getElementById("opActualQty").value),
+        condition: document.getElementById("opCondition").value,
+        notes: document.getElementById("opNotes").value,
+        sync_inventory: document.getElementById("opSyncInventory").checked,
+      }),
+    });
+    showToast("Catatan stock opname berhasil disimpan.");
+    closeModal("opnameModal");
+    loadInventory();
+    loadStockOpnames();
+    loadDashboard();
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
+async function deleteOpname(id) {
+  if (!confirm("Yakin ingin menghapus catatan stock opname ini?")) return;
+  try {
+    await api(`/api/stock-opnames/${id}`, { method: "DELETE" });
+    showToast("Catatan stock opname dihapus.");
+    loadStockOpnames();
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
 // --- AUTH ---
 async function submitLogin(e) {
   e.preventDefault();
@@ -708,8 +931,10 @@ async function submitLogin(e) {
     applyAuthUI();
     closeModal("loginModal");
     showToast("Berhasil login sebagai Admin.");
+    loadAnnouncements();
     loadInventory();
     loadLoans();
+    loadStockOpnames();
     loadDocuments();
     loadAssignments();
     loadSubmissions();

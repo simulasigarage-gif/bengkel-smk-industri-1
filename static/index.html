@@ -46,6 +46,17 @@
         <span id="serverClock" class="clock-chip"></span>
       </div>
 
+      <div class="card mb-12" style="border-left: 4px solid var(--amber-500);">
+        <div class="card-header">
+          <div>
+            <h3>Info Penting Bengkel</h3>
+            <p class="muted" style="font-size:12.5px">Pengumuman resmi bengkel untuk seluruh siswa tanpa perlu login.</p>
+          </div>
+          <button class="btn btn-sm btn-amber admin-only hidden" onclick="openAnnouncementModal()">+ Tambah Info Penting</button>
+        </div>
+        <div id="announcementsList" class="upcoming-list"></div>
+      </div>
+
       <div class="stats-grid" id="statsGrid"></div>
 
       <div class="card mt-20">
@@ -67,12 +78,14 @@
         <div class="btn-group">
           <button class="btn btn-amber admin-only hidden" onclick="openInventoryModal()">+ Tambah Barang</button>
           <button class="btn btn-primary admin-only hidden" onclick="openLoanModal()">+ Catat Peminjaman</button>
+          <button class="btn btn-green admin-only hidden" onclick="openOpnameModal()">+ Catat Stock Opname</button>
         </div>
       </div>
 
       <div class="subtabs">
         <button class="subtab active" data-subtab="inv-items" onclick="switchSubtab('inventory', 'inv-items', this)">Daftar Barang</button>
         <button class="subtab" data-subtab="inv-loans" onclick="switchSubtab('inventory', 'inv-loans', this)">Peminjaman Alat</button>
+        <button class="subtab" data-subtab="inv-opname" onclick="switchSubtab('inventory', 'inv-opname', this)">Stock Opname &amp; Rekap Bulanan</button>
       </div>
 
       <div id="sub-inv-items" class="subtab-panel active">
@@ -121,6 +134,62 @@
             </thead>
             <tbody id="loansTableBody"></tbody>
           </table>
+        </div>
+      </div>
+
+      <div id="sub-inv-opname" class="subtab-panel">
+        <div class="toolbar">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <label for="opnameMonthFilter" style="font-size:13.5px;font-weight:600">Pilih Bulan Rekap:</label>
+            <input type="month" id="opnameMonthFilter" onchange="loadStockOpnames()" />
+            <button class="btn btn-sm btn-outline" onclick="document.getElementById('opnameMonthFilter').value='';loadStockOpnames()">Semua Bulan</button>
+          </div>
+          <button class="btn btn-sm btn-green admin-only hidden" onclick="openOpnameModal()">+ Input Stock Opname</button>
+        </div>
+
+        <div class="card mb-12">
+          <div class="card-header">
+            <h3>Rekap Petugas Stock Opname per Bulan</h3>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Bulan</th>
+                  <th>Petugas Pemeriksa</th>
+                  <th>Tanggal Terakhir</th>
+                  <th>Total Dicek</th>
+                  <th>Sesuai</th>
+                  <th>Ada Selisih</th>
+                </tr>
+              </thead>
+              <tbody id="opnameSummaryBody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h3>Rincian Catatan Stock Opname</h3>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Tanggal</th>
+                  <th>Petugas</th>
+                  <th>Barang</th>
+                  <th>Stok Sistem</th>
+                  <th>Stok Fisik</th>
+                  <th>Selisih</th>
+                  <th>Kondisi</th>
+                  <th>Catatan</th>
+                  <th class="admin-only hidden">Aksi</th>
+                </tr>
+              </thead>
+              <tbody id="opnameTableBody"></tbody>
+            </table>
+          </div>
         </div>
       </div>
     </section>
@@ -175,10 +244,20 @@
             <input type="text" id="nisLookupInput" placeholder="Masukkan NIS Anda untuk cek status & nilai..." />
             <button class="btn btn-primary" onclick="loadSubmissions()">Cek Tugas Saya</button>
           </div>
+          <select id="adminSubClassFilter" class="admin-only hidden" onchange="loadSubmissions()">
+            <option value="">Semua Kelas TBSM</option>
+            <option value="X TBSM 1">X TBSM 1</option>
+            <option value="X TBSM 2">X TBSM 2</option>
+            <option value="XI TBSM 1">XI TBSM 1</option>
+            <option value="XI TBSM 2">XI TBSM 2</option>
+            <option value="XII TBSM 1">XII TBSM 1</option>
+            <option value="XII TBSM 2">XII TBSM 2</option>
+          </select>
           <select id="adminSubTaskFilter" class="admin-only hidden" onchange="loadSubmissions()">
             <option value="">Semua Tugas</option>
           </select>
         </div>
+        <div id="adminClassSummary" class="badges mb-12 admin-only hidden"></div>
         <div class="table-wrap">
           <table>
             <thead>
@@ -449,7 +528,15 @@
           </div>
           <div class="form-group">
             <label>Kelas *</label>
-            <input type="text" id="subStudentClass" required placeholder="Contoh: XI TKR 1" />
+            <select id="subStudentClass" required>
+              <option value="">-- Pilih Kelas --</option>
+              <option value="X TBSM 1">X TBSM 1</option>
+              <option value="X TBSM 2">X TBSM 2</option>
+              <option value="XI TBSM 1">XI TBSM 1</option>
+              <option value="XI TBSM 2">XI TBSM 2</option>
+              <option value="XII TBSM 1">XII TBSM 1</option>
+              <option value="XII TBSM 2">XII TBSM 2</option>
+            </select>
           </div>
         </div>
         <div class="form-group">
@@ -499,6 +586,101 @@
         <div class="modal-actions">
           <button type="button" class="btn btn-outline" onclick="closeModal('gradeModal')">Batal</button>
           <button type="submit" class="btn btn-primary">Simpan Nilai</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL INFO PENTING -->
+  <div id="announcementModal" class="modal hidden">
+    <div class="modal-card modal-sm">
+      <div class="modal-head">
+        <h3 id="announcementModalTitle">Tambah Info Penting</h3>
+        <button class="close-btn" onclick="closeModal('announcementModal')">&times;</button>
+      </div>
+      <form id="announcementForm" onsubmit="submitAnnouncement(event)">
+        <input type="hidden" id="annId" />
+        <div class="form-group">
+          <label>Judul Info *</label>
+          <input type="text" id="annTitle" required placeholder="Contoh: Jadwal Praktik Minggu Ini" />
+        </div>
+        <div class="form-group">
+          <label>Prioritas</label>
+          <select id="annPriority">
+            <option value="Penting">Penting</option>
+            <option value="Info">Info</option>
+            <option value="Peringatan">Peringatan</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <label>Isi Pengumuman *</label>
+          <textarea id="annContent" rows="4" required placeholder="Tulis informasi yang dapat dilihat seluruh siswa..."></textarea>
+        </div>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-outline" onclick="closeModal('announcementModal')">Batal</button>
+          <button type="submit" class="btn btn-primary">Simpan Info</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL STOCK OPNAME -->
+  <div id="opnameModal" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3>Catat Stock Opname Inventaris</h3>
+        <button class="close-btn" onclick="closeModal('opnameModal')">&times;</button>
+      </div>
+      <form id="opnameForm" onsubmit="submitOpname(event)">
+        <div class="form-row">
+          <div class="form-group">
+            <label>Bulan Rekap *</label>
+            <input type="month" id="opMonth" required />
+          </div>
+          <div class="form-group">
+            <label>Tanggal Pengecekan *</label>
+            <input type="date" id="opDate" required />
+          </div>
+        </div>
+        <div class="form-group">
+          <label>Nama Petugas Stock Opname *</label>
+          <input type="text" id="opInspector" required placeholder="Contoh: Pak Budi / Kepala Bengkel" />
+        </div>
+        <div class="form-group">
+          <label>Pilih Barang Inventaris *</label>
+          <select id="opInventoryId" required onchange="onOpnameItemChange()"></select>
+        </div>
+        <div class="form-row">
+          <div class="form-group">
+            <label>Stok di Sistem</label>
+            <input type="number" id="opSystemQty" readonly style="background:#f1f5f9" />
+          </div>
+          <div class="form-group">
+            <label>Stok Fisik Aktual *</label>
+            <input type="number" id="opActualQty" min="0" required />
+          </div>
+          <div class="form-group">
+            <label>Kondisi Aktual</label>
+            <select id="opCondition">
+              <option value="Baik">Baik</option>
+              <option value="Perlu Perbaikan">Perlu Perbaikan</option>
+              <option value="Rusak">Rusak</option>
+            </select>
+          </div>
+        </div>
+        <div class="form-group">
+          <label>Catatan Pemeriksaan</label>
+          <textarea id="opNotes" rows="2" placeholder="Misal: 1 unit hilang / rusak ringan..."></textarea>
+        </div>
+        <div class="form-group">
+          <label class="checkbox-label">
+            <input type="checkbox" id="opSyncInventory" checked />
+            Sinkronkan stok &amp; kondisi barang di daftar inventaris dengan hasil fisik ini
+          </label>
+        </div>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-outline" onclick="closeModal('opnameModal')">Batal</button>
+          <button type="submit" class="btn btn-primary">Simpan Stock Opname</button>
         </div>
       </form>
     </div>
