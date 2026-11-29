@@ -140,6 +140,7 @@ function switchTab(tabName) {
     loadStockOpnames();
   }
   if (tabName === "documents") loadDocuments();
+  if (tabName === "materials") loadMaterials();
   if (tabName === "assignments") {
     loadAssignments();
     loadSubmissions();
@@ -521,6 +522,7 @@ async function submitDocument(e) {
     showToast("Dokumen administrasi tersimpan.");
     closeModal("documentModal");
     loadDocuments();
+    loadMaterials();
     loadDashboard();
   } catch (err) {
     showToast(err.message, true);
@@ -533,10 +535,50 @@ async function deleteDocument(id) {
     await api(`/api/documents/${id}`, { method: "DELETE" });
     showToast("Dokumen dihapus.");
     loadDocuments();
+    loadMaterials();
     loadDashboard();
   } catch (err) {
     showToast(err.message, true);
   }
+}
+
+// --- MATERI BELAJAR (BAHAN AJAR) ---
+async function loadMaterials() {
+  const q = encodeURIComponent((document.getElementById("materialSearch")?.value || "").trim());
+  const rows = await api(`/api/documents?category=${encodeURIComponent("Bahan Ajar")}&q=${q}`);
+  const grid = document.getElementById("materialsGrid");
+  if (!grid) return;
+  if (!rows.length) {
+    grid.innerHTML = `<div class="card muted">Belum ada materi belajar (Bahan Ajar) yang diunggah guru.</div>`;
+    return;
+  }
+  grid.innerHTML = rows
+    .map(
+      (doc) => `
+      <div class="item-card">
+        <div>
+          <div class="badges mb-12">
+            <span class="badge badge-blue">Bahan Ajar</span>
+            <span class="badge">${formatDateTime(doc.created_at)}</span>
+          </div>
+          <h3>${escapeHtml(doc.title)}</h3>
+          <p class="muted" style="margin-top:6px">${escapeHtml(doc.description || "Materi pembelajaran bengkel SMK INDUSTRI NASIONAL 1.")}</p>
+        </div>
+        <div class="btn-group">
+          ${doc.file_path ? `<a class="btn btn-sm btn-primary" href="${escapeHtml(doc.file_path)}" target="_blank" download="${escapeHtml(doc.file_name || "")}">Download Materi</a>` : ""}
+          ${doc.gdrive_url ? `<a class="btn btn-sm btn-outline" href="${escapeHtml(doc.gdrive_url)}" target="_blank" rel="noopener">Buka Link Materi</a>` : ""}
+          <button class="btn btn-sm btn-red admin-only ${state.isAdmin ? "" : "hidden"}" onclick="deleteDocument(${doc.id})">Hapus</button>
+        </div>
+      </div>
+    `
+    )
+    .join("");
+}
+
+function openMaterialModal() {
+  document.getElementById("documentForm").reset();
+  document.getElementById("docCategory").value = "Bahan Ajar";
+  openModal("documentModal");
 }
 
 // --- ASSIGNMENTS ---
@@ -2064,6 +2106,7 @@ async function submitLogin(e) {
     loadLoans();
     loadStockOpnames();
     loadDocuments();
+    loadMaterials();
     loadAssignments();
     loadSubmissions();
   } catch (err) {

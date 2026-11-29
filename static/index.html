@@ -31,6 +31,7 @@
       <button class="nav-tab" data-tab="sidang">Sidang Komprehensif</button>
       <button class="nav-tab" data-tab="inventory">Inventaris Bengkel</button>
       <button class="nav-tab" data-tab="documents">Dokumen Administrasi</button>
+      <button class="nav-tab" data-tab="materials">Materi Belajar</button>
       <button class="nav-tab" data-tab="assignments">Tugas &amp; Soal (GDrive / GForm)</button>
     </div>
   </nav>
@@ -383,6 +384,7 @@
         <input type="search" id="docSearch" placeholder="Cari judul atau deskripsi dokumen..." oninput="loadDocuments()" />
         <select id="docCategoryFilter" onchange="loadDocuments()">
           <option value="">Semua Kategori</option>
+          <option value="Bahan Ajar">Bahan Ajar</option>
           <option value="SOP Bengkel">SOP Bengkel</option>
           <option value="Jadwal Praktik">Jadwal Praktik</option>
           <option value="Administrasi">Administrasi</option>
@@ -392,6 +394,23 @@
       </div>
 
       <div id="documentsGrid" class="cards-grid"></div>
+    </section>
+
+    <!-- MATERI BELAJAR (TERINTEGRASI BAHAN AJAR) -->
+    <section id="tab-materials" class="tab-panel">
+      <div class="section-head">
+        <div>
+          <h2>Materi Belajar (Bahan Ajar)</h2>
+          <p class="muted">Akses &amp; unduh materi pembelajaran bengkel (Word, Excel, PowerPoint, PDF, atau Link). Terintegrasi dengan Dokumen Administrasi kategori <strong>Bahan Ajar</strong>.</p>
+        </div>
+        <button class="btn btn-amber admin-only hidden" onclick="openMaterialModal()">+ Upload Materi Belajar</button>
+      </div>
+
+      <div class="toolbar">
+        <input type="search" id="materialSearch" placeholder="Cari judul atau deskripsi materi belajar..." oninput="loadMaterials()" />
+      </div>
+
+      <div id="materialsGrid" class="cards-grid"></div>
     </section>
 
     <!-- TUGAS & SOAL -->
@@ -638,6 +657,7 @@
         <div class="form-group">
           <label>Kategori *</label>
           <select id="docCategory">
+            <option value="Bahan Ajar">Bahan Ajar</option>
             <option value="SOP Bengkel">SOP Bengkel</option>
             <option value="Jadwal Praktik">Jadwal Praktik</option>
             <option value="Administrasi">Administrasi</option>
@@ -646,12 +666,12 @@
           </select>
         </div>
         <div class="form-group">
-          <label>Upload File (PDF, Word, Excel, Gambar)</label>
-          <input type="file" id="docFile" />
+          <label>Upload File (Word, Excel, PowerPoint, PDF, Gambar)</label>
+          <input type="file" id="docFile" accept=".doc,.docx,.xls,.xlsx,.ppt,.pptx,.pdf,.jpg,.jpeg,.png,.csv" />
         </div>
         <div class="form-group">
-          <label>Atau Link Google Drive Dokumen</label>
-          <input type="url" id="docGdrive" placeholder="https://drive.google.com/..." />
+          <label>Atau Link Materi / Google Drive</label>
+          <input type="url" id="docGdrive" placeholder="https://drive.google.com/... atau link materi" />
         </div>
         <div class="form-group">
           <label>Deskripsi</label>
