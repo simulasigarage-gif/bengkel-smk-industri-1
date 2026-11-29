@@ -130,6 +130,7 @@ function switchTab(tabName) {
   });
   if (tabName === "dashboard") loadDashboard();
   if (tabName === "students") loadStudents();
+  if (tabName === "sidang") loadSidangList();
   if (tabName === "inventory") {
     loadInventory();
     loadLoans();
@@ -1761,6 +1762,209 @@ async function importStudentsFromFile(e) {
   }
 }
 
+function downloadStudentsPdf() {
+  const cls = document.getElementById("studentClassFilter").value;
+  if (!cls) {
+    showToast("Pilih kelas terlebih dahulu sebelum mengunduh rekap PDF.", true);
+    return;
+  }
+  document.getElementById("studentsPrintClassLabel").textContent = `Kelas: ${cls} • Dicetak pada ${new Date().toLocaleString("id-ID")}`;
+  document.body.classList.add("printing-students");
+  window.print();
+  setTimeout(() => document.body.classList.remove("printing-students"), 500);
+}
+
+// --- SIDANG KOMPREHENSIF (KHUSUS KELAS XII) ---
+async function submitSidangUpload(e) {
+  e.preventDefault();
+  const fd = new FormData();
+  fd.append("student_name", document.getElementById("sidangName").value);
+  fd.append("student_nis", document.getElementById("sidangNis").value);
+  fd.append("student_class", document.getElementById("sidangClass").value);
+  fd.append("title", document.getElementById("sidangTitle").value);
+  const file = document.getElementById("sidangPdfFile").files[0];
+  if (file) fd.append("file", file);
+
+  const resBox = document.getElementById("sidangCheckResult");
+  const appealBox = document.getElementById("sidangAppealBox");
+  resBox.classList.add("hidden");
+  appealBox.classList.add("hidden");
+
+  try {
+    const res = await api("/api/sidang/upload", { method: "POST", body: fd });
+    if (res.allowed) {
+      const sub = res.submission;
+      resBox.className = "banner-info mt-20";
+      resBox.style.background = "#dcfce7";
+      resBox.style.borderColor = "#86efac";
+      resBox.style.color = "#166534";
+      resBox.innerHTML = `
+        <strong>Berhasil Diunggah!</strong> Materi Anda lolos batas maksimal 70%.<br/>
+        • <strong>AI Detector:</strong> ${sub.ai_score}% (${escapeHtml(sub.ai_notes)})<br/>
+        • <strong>Plagiarism:</strong> ${sub.plagiarism_score}% (${escapeHtml(sub.plagiarism_notes)})
+      `;
+      resBox.classList.remove("hidden");
+      showToast("Materi Sidang Komprehensif berhasil diunggah!");
+      document.getElementById("sidangUploadForm").reset();
+      loadSidangList();
+    } else {
+      resBox.className = "banner-info mt-20";
+      resBox.style.background = "#fee2e2";
+      resBox.style.borderColor = "#fca5a5";
+      resBox.style.color = "#991b1b";
+      resBox.innerHTML = `
+        <strong>Upload Ditolak (&gt; 70%)!</strong> ${escapeHtml(res.message)}<br/>
+        • <strong>AI Detector:</strong> ${res.ai_score}% (${escapeHtml(res.ai_notes)})<br/>
+        • <strong>Plagiarism:</strong> ${res.plagiarism_score}% (${escapeHtml(res.plagiarism_notes)})
+      `;
+      resBox.classList.remove("hidden");
+      document.getElementById("appealAiScore").value = res.ai_score;
+      document.getElementById("appealPlagScore").value = res.plagiarism_score;
+      appealBox.classList.remove("hidden");
+      showToast("Nilai AI atau Plagiarism > 70%. Silakan ajukan sanggahan dengan screenshot JPG.", true);
+    }
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
+async function submitSidangAppeal(e) {
+  e.preventDefault();
+  const fd = new FormData();
+  fd.append("student_name", document.getElementById("sidangName").value);
+  fd.append("student_nis", document.getElementById("sidangNis").value);
+  fd.append("student_class", document.getElementById("sidangClass").value);
+  fd.append("title", document.getElementById("sidangTitle").value);
+  fd.append("ai_score", document.getElementById("appealAiScore").value);
+  fd.append("plagiarism_score", document.getElementById("appealPlagScore").value);
+  fd.append("appeal_notes", document.getElementById("appealNotes").value);
+  const pdfFile = document.getElementById("sidangPdfFile").files[0];
+  const imgFile = document.getElementById("appealScreenshot").files[0];
+  if (pdfFile) fd.append("file", pdfFile);
+  if (imgFile) fd.append("screenshot", imgFile);
+
+  try {
+    await api("/api/sidang/appeal", { method: "POST", body: fd });
+    showToast("Sanggahan berhasil dikirim! Menunggu peninjauan (ACC / Tidak) dari Guru.");
+    document.getElementById("sidangAppealForm").reset();
+    document.getElementById("sidangAppealBox").classList.add("hidden");
+    loadSidangList();
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
+async function loadSidangList() {
+  const q = encodeURIComponent((document.getElementById("sidangSearchInput")?.value || "").trim());
+  const rows = await api(`/api/sidang?q=${q}`);
+
+  // Admin: Pending appeals
+  const appealsBody = document.getElementById("sidangAppealsBody");
+  if (state.isAdmin && appealsBody) {
+    const pending = rows.filter((r) => r.status === "pending_review");
+    if (!pending.length) {
+      appealsBody.innerHTML = `<tr><td colspan="5" class="muted">Tidak ada sanggahan yang menunggu peninjauan.</td></tr>`;
+    } else {
+      appealsBody.innerHTML = pending
+        .map(
+          (r) => `
+        <tr>
+          <td>
+            <strong>${escapeHtml(r.student_name)}</strong>
+            <div class="muted" style="font-size:12px">NIS: ${escapeHtml(r.student_nis || "-")} • ${escapeHtml(r.student_class)}</div>
+          </td>
+          <td>
+            <strong>${escapeHtml(r.title)}</strong>
+            ${r.pdf_path ? `<div style="margin-top:4px"><a class="btn btn-sm btn-outline" href="${escapeHtml(r.pdf_path)}" target="_blank">Download PDF</a></div>` : ""}
+          </td>
+          <td>
+            <span class="badge ${r.ai_score > 70 ? "badge-red" : "badge-green"}">AI: ${r.ai_score}%</span>
+            <span class="badge ${r.plagiarism_score > 70 ? "badge-red" : "badge-green"}">Plag: ${r.plagiarism_score}%</span>
+          </td>
+          <td>
+            ${r.appeal_screenshot_path ? `<a class="btn btn-sm btn-outline" href="${escapeHtml(r.appeal_screenshot_path)}" target="_blank">Lihat Screenshot JPG</a>` : ""}
+            <div class="muted" style="font-size:12px;margin-top:4px">${escapeHtml(r.appeal_notes || "-")}</div>
+          </td>
+          <td>
+            <div class="btn-group">
+              <button class="btn btn-sm btn-green" onclick="reviewSidang(${r.id}, 'acc')">ACC</button>
+              <button class="btn btn-sm btn-red" onclick="reviewSidang(${r.id}, 'reject')">Tidak ACC</button>
+            </div>
+          </td>
+        </tr>
+      `
+        )
+        .join("");
+    }
+  }
+
+  // Approved + search results list
+  const listBody = document.getElementById("sidangListBody");
+  const visibleRows = state.isAdmin ? rows.filter((r) => r.status !== "pending_review") : rows;
+  if (!visibleRows.length) {
+    listBody.innerHTML = `<tr><td colspan="6" class="muted">Belum ada materi Sidang Komprehensif yang diunggah.</td></tr>`;
+    return;
+  }
+  listBody.innerHTML = visibleRows
+    .map((r) => {
+      let statusBadge = `<span class="badge badge-green">Lolos Otomatis</span>`;
+      if (r.status === "approved_appeal") statusBadge = `<span class="badge badge-blue">ACC Guru (Sanggahan)</span>`;
+      else if (r.status === "pending_review") statusBadge = `<span class="badge badge-amber">Menunggu ACC Guru</span>`;
+      else if (r.status === "rejected_appeal") statusBadge = `<span class="badge badge-red">Ditolak Guru</span>`;
+
+      return `
+        <tr>
+          <td>
+            <strong>${escapeHtml(r.student_name)}</strong>
+            <div class="muted" style="font-size:12px">${r.student_nis ? `NIS: ${escapeHtml(r.student_nis)} • ` : ""}${escapeHtml(r.student_class)}</div>
+          </td>
+          <td>
+            <strong>${escapeHtml(r.title)}</strong>
+            ${r.admin_decision_notes ? `<div class="muted" style="font-size:12px">Catatan Guru: ${escapeHtml(r.admin_decision_notes)}</div>` : ""}
+          </td>
+          <td><span class="badge ${r.ai_score > 70 ? "badge-red" : "badge-green"}">${r.ai_score}%</span></td>
+          <td><span class="badge ${r.plagiarism_score > 70 ? "badge-red" : "badge-green"}">${r.plagiarism_score}%</span></td>
+          <td>${statusBadge}</td>
+          <td>
+            <div class="btn-group">
+              ${r.pdf_path ? `<a class="btn btn-sm btn-primary" href="${escapeHtml(r.pdf_path)}" target="_blank" download="${escapeHtml(r.pdf_name || "")}">Download Materi</a>` : "-"}
+              ${state.isAdmin ? `<button class="btn btn-sm btn-red" onclick="deleteSidang(${r.id})">Hapus</button>` : ""}
+            </div>
+          </td>
+        </tr>
+      `;
+    })
+    .join("");
+}
+
+async function reviewSidang(id, decision) {
+  const label = decision === "acc" ? "ACC (Izinkan Upload)" : "Tidak ACC (Tolak)";
+  const notes = prompt(`Catatan kebijakan Guru untuk keputusan "${label}" (opsional):`, "");
+  if (notes === null) return;
+  try {
+    await api(`/api/sidang/${id}/review`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ decision, admin_notes: notes }),
+    });
+    showToast(decision === "acc" ? "Sanggahan di-ACC! Materi resmi disetujui." : "Sanggahan ditolak.");
+    loadSidangList();
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
+async function deleteSidang(id) {
+  if (!confirm("Yakin ingin menghapus data materi sidang ini?")) return;
+  try {
+    await api(`/api/sidang/${id}`, { method: "DELETE" });
+    showToast("Data materi sidang dihapus.");
+    loadSidangList();
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
 // --- AUTH ---
 async function submitLogin(e) {
   e.preventDefault();
@@ -1780,6 +1984,7 @@ async function submitLogin(e) {
     showToast("Berhasil login sebagai Admin.");
     loadAnnouncements();
     loadStudents();
+    loadSidangList();
     loadInventory();
     loadLoans();
     loadStockOpnames();
@@ -1798,6 +2003,7 @@ async function logoutAdmin() {
   applyAuthUI();
   showToast("Anda telah keluar dari mode Admin.");
   loadStudents();
+  loadSidangList();
   loadInventory();
   loadLoans();
   loadDocuments();

@@ -701,4 +701,27 @@ tr:last-child td {
   .no-print {
     display: none !important;
   }
+  body.printing-students * {
+    visibility: hidden !important;
+  }
+  body.printing-students #studentsPrintArea,
+  body.printing-students #studentsPrintArea * {
+    visibility: visible !important;
+  }
+  body.printing-students #studentsPrintArea {
+    position: absolute !important;
+    left: 0 !important;
+    top: 0 !important;
+    width: 100% !important;
+  }
+}
+
+.print-only-header {
+  display: none;
+}
+
+@media print {
+  body.printing-students .print-only-header {
+    display: block !important;
+  }
 }

@@ -28,6 +28,7 @@
     <div class="container nav-tabs" id="mainNav">
       <button class="nav-tab active" data-tab="dashboard">Dashboard</button>
       <button class="nav-tab" data-tab="students">Data Siswa</button>
+      <button class="nav-tab" data-tab="sidang">Sidang Komprehensif</button>
       <button class="nav-tab" data-tab="inventory">Inventaris Bengkel</button>
       <button class="nav-tab" data-tab="documents">Dokumen Administrasi</button>
       <button class="nav-tab" data-tab="assignments">Tugas &amp; Soal (GDrive / GForm)</button>
@@ -65,6 +66,7 @@
           <h3>Tugas &amp; Soal Jatuh Tempo Terdekat</h3>
           <div class="btn-group">
             <button class="btn btn-sm btn-amber" onclick="switchTab('students')">Buka Data Siswa &amp; Rekap Tugas</button>
+            <button class="btn btn-sm btn-outline" onclick="switchTab('sidang')">Sidang Komprehensif (XII)</button>
             <button class="btn btn-sm btn-primary" onclick="switchTab('assignments')">Lihat Semua Tugas</button>
           </div>
         </div>
@@ -80,6 +82,7 @@
           <p class="muted">Pilih kelas untuk melihat daftar siswa, status pengumpulan tugas (<strong style="color:var(--green)">✓</strong> sudah / <strong style="color:var(--red)">✗</strong> belum), dan nilai tiap tugas.</p>
         </div>
         <div class="btn-group admin-only hidden">
+          <button class="btn btn-outline" onclick="downloadStudentsPdf()">Download Rekap PDF</button>
           <a class="btn btn-outline" href="/api/students/template" download="Template_Data_Siswa_SMK.xlsx">Template Excel Siswa</a>
           <label class="btn btn-primary" style="cursor:pointer;margin:0">
             Import Data Siswa (Excel)
@@ -101,19 +104,143 @@
         </select>
       </div>
 
-      <div class="table-wrap">
-        <table>
-          <thead id="studentsTableHead">
-            <tr>
-              <th>No. Absen</th>
-              <th>Nama Siswa</th>
-              <th>Rekap Tugas &amp; Nilai</th>
-            </tr>
-          </thead>
-          <tbody id="studentsTableBody">
-            <tr><td colspan="3" class="muted">Silakan pilih kelas terlebih dahulu untuk menampilkan data siswa.</td></tr>
-          </tbody>
-        </table>
+      <div id="studentsPrintArea">
+        <div id="studentsPrintHeader" class="print-only-header" style="margin-bottom:12px">
+          <h3 style="margin:0">SMK INDUSTRI NASIONAL 1 — REKAP DATA SISWA &amp; TUGAS</h3>
+          <p id="studentsPrintClassLabel" class="muted" style="margin:2px 0 0 0"></p>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead id="studentsTableHead">
+              <tr>
+                <th>No. Absen</th>
+                <th>Nama Siswa</th>
+                <th>Rekap Tugas &amp; Nilai</th>
+              </tr>
+            </thead>
+            <tbody id="studentsTableBody">
+              <tr><td colspan="3" class="muted">Silakan pilih kelas terlebih dahulu untuk menampilkan data siswa.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- SIDANG KOMPREHENSIF (KHUSUS KELAS XII) -->
+    <section id="tab-sidang" class="tab-panel">
+      <div class="section-head">
+        <div>
+          <h2>Sidang Komprehensif (Khusus Kelas XII TBSM)</h2>
+          <p class="muted">Unggah materi sidang dalam format PDF. Sistem otomatis mengecek <strong>AI Detector</strong> dan <strong>Plagiarism</strong> (batas maksimal <strong>70%</strong>).</p>
+        </div>
+      </div>
+
+      <div class="card mb-12">
+        <div class="card-header">
+          <h3>Unggah Materi Sidang Komprehensif (PDF)</h3>
+        </div>
+        <form id="sidangUploadForm" onsubmit="submitSidangUpload(event)">
+          <div class="form-row">
+            <div class="form-group">
+              <label>Nama Lengkap Siswa *</label>
+              <input type="text" id="sidangName" required placeholder="Nama lengkap" />
+            </div>
+            <div class="form-group">
+              <label>NIS *</label>
+              <input type="text" id="sidangNis" required placeholder="NIS" />
+            </div>
+            <div class="form-group">
+              <label>Kelas (Khusus Kelas XII) *</label>
+              <select id="sidangClass" required>
+                <option value="">-- Pilih Kelas XII --</option>
+                <option value="XII TBSM 1">XII TBSM 1</option>
+                <option value="XII TBSM 2">XII TBSM 2</option>
+              </select>
+            </div>
+          </div>
+          <div class="form-row">
+            <div class="form-group">
+              <label>Judul Materi Sidang Komprehensif *</label>
+              <input type="text" id="sidangTitle" required placeholder="Contoh: Analisis Sistem Injeksi Sepeda Motor" />
+            </div>
+            <div class="form-group">
+              <label>File Materi (Wajib PDF) *</label>
+              <input type="file" id="sidangPdfFile" accept=".pdf,application/pdf" required />
+            </div>
+          </div>
+          <button type="submit" class="btn btn-primary">Cek AI &amp; Plagiarism lalu Unggah</button>
+        </form>
+
+        <div id="sidangCheckResult" class="hidden mt-20"></div>
+
+        <!-- FORM SANGGAHAN SISWA (MUNCUL JIKA > 70%) -->
+        <div id="sidangAppealBox" class="hidden mt-20" style="border:1px solid #fca5a5;background:#fef2f2;border-radius:10px;padding:16px">
+          <h4 style="color:#991b1b;margin-bottom:6px">Ajukan Sanggahan (Upload Screenshot JPG)</h4>
+          <p class="muted" style="font-size:13px;margin-bottom:10px">
+            Jika Anda yakin materi Anda bukan hasil AI/Plagiat, unggah screenshot <strong>JPG</strong> hasil pengecekan AI Detector / Plagiarism pembanding Anda untuk ditinjau Guru (ACC / Tidak ACC).
+          </p>
+          <form id="sidangAppealForm" onsubmit="submitSidangAppeal(event)">
+            <input type="hidden" id="appealAiScore" value="0" />
+            <input type="hidden" id="appealPlagScore" value="0" />
+            <div class="form-row">
+              <div class="form-group">
+                <label>Screenshot Hasil Cek (JPG / PNG) *</label>
+                <input type="file" id="appealScreenshot" accept=".jpg,.jpeg,.png,image/jpeg,image/png" required />
+              </div>
+              <div class="form-group">
+                <label>Catatan Sanggahan untuk Guru *</label>
+                <input type="text" id="appealNotes" required placeholder="Jelaskan alasan sanggahan Anda..." />
+              </div>
+            </div>
+            <button type="submit" class="btn btn-amber">Kirim Sanggahan ke Guru</button>
+          </form>
+        </div>
+      </div>
+
+      <!-- SANGGAHAN MENUNGGU ACC (ADMIN ONLY) -->
+      <div class="card mb-12 admin-only hidden" style="border-left:4px solid var(--red)">
+        <div class="card-header">
+          <h3>Peninjauan Sanggahan Siswa (Menunggu ACC / Tidak)</h3>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Siswa</th>
+                <th>Judul Materi &amp; PDF</th>
+                <th>AI / Plagiarism</th>
+                <th>Screenshot JPG &amp; Alasan</th>
+                <th>Kebijakan Guru</th>
+              </tr>
+            </thead>
+            <tbody id="sidangAppealsBody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- DAFTAR MATERI SIDANG LOLOS -->
+      <div class="card">
+        <div class="card-header" style="flex-wrap:wrap">
+          <h3>Daftar Siswa Lolos Upload Materi Sidang Komprehensif</h3>
+          <div class="nis-search" style="max-width:360px">
+            <input type="text" id="sidangSearchInput" placeholder="Cari Nama / NIS untuk cek status sanggahan..." oninput="loadSidangList()" />
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Siswa</th>
+                <th>Judul Materi</th>
+                <th>AI Detector</th>
+                <th>Plagiarism</th>
+                <th>Status</th>
+                <th>Materi PDF</th>
+              </tr>
+            </thead>
+            <tbody id="sidangListBody"></tbody>
+          </table>
+        </div>
       </div>
     </section>
 
