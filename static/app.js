@@ -600,26 +600,76 @@ async function loadAssignments() {
 
 let builderQuestions = [];
 
+function getMaxQuestions() {
+  return document.getElementById("taskType").value === "essay" ? 10 : 40;
+}
+
+function downloadQuestionTemplate(fmt) {
+  const type = document.getElementById("taskType").value === "essay" ? "essay" : "mcq";
+  window.open(`/api/assignments/template?type=${encodeURIComponent(type)}&format=${encodeURIComponent(fmt)}`, "_blank");
+}
+
 function onTaskTypeChange() {
   const type = document.getElementById("taskType").value;
   const sec = document.getElementById("questionBuilderSection");
   sec.classList.toggle("hidden", type === "upload");
   document.getElementById("questionBuilderTitle").textContent =
-    type === "mcq" ? "Daftar Soal Pilihan Ganda" : "Daftar Soal Essay & Kunci Jawaban";
+    type === "mcq" ? "Daftar Soal Pilihan Ganda (Maks. 40)" : "Daftar Soal Essay & Kunci Jawaban (Maks. 10)";
+  const maxQ = getMaxQuestions();
+  const countInput = document.getElementById("questionCountInput");
+  if (countInput) {
+    countInput.max = String(maxQ);
+  }
+  const hint = document.getElementById("questionLimitHint");
+  if (hint) {
+    hint.textContent = type === "essay" ? "Maksimal 10 butir soal Essay" : "Maksimal 40 butir soal Pilihan Ganda";
+  }
   if (type !== "upload" && builderQuestions.length === 0) {
     addQuestionRow();
   } else {
+    if (builderQuestions.length > maxQ) {
+      builderQuestions = builderQuestions.slice(0, maxQ);
+    }
     renderQuestionsBuilder();
   }
 }
 
-function addQuestionRow() {
-  const type = document.getElementById("taskType").value;
+function makeEmptyQuestion(type) {
   if (type === "mcq") {
-    builderQuestions.push({ question: "", options: { A: "", B: "", C: "", D: "" }, correct: "A" });
-  } else {
-    builderQuestions.push({ question: "", answer_key: "" });
+    return { question: "", options: { A: "", B: "", C: "", D: "" }, correct: "A" };
   }
+  return { question: "", answer_key: "" };
+}
+
+function applyQuestionCount() {
+  collectQuestionsFromBuilder();
+  const type = document.getElementById("taskType").value;
+  const maxQ = getMaxQuestions();
+  let target = parseInt(document.getElementById("questionCountInput").value || "1", 10);
+  if (Number.isNaN(target) || target < 1) target = 1;
+  if (target > maxQ) {
+    target = maxQ;
+    showToast(`Maksimal ${maxQ} butir soal untuk tipe ini.`, true);
+  }
+  document.getElementById("questionCountInput").value = target;
+  while (builderQuestions.length < target) {
+    builderQuestions.push(makeEmptyQuestion(type));
+  }
+  if (builderQuestions.length > target) {
+    builderQuestions = builderQuestions.slice(0, target);
+  }
+  renderQuestionsBuilder();
+}
+
+function addQuestionRow() {
+  collectQuestionsFromBuilder();
+  const type = document.getElementById("taskType").value;
+  const maxQ = getMaxQuestions();
+  if (builderQuestions.length >= maxQ) {
+    showToast(`Batas maksimal ${maxQ} butir soal sudah tercapai.`, true);
+    return;
+  }
+  builderQuestions.push(makeEmptyQuestion(type));
   renderQuestionsBuilder();
 }
 
@@ -682,13 +732,86 @@ async function importQuestionsFromFile(e) {
   }
 }
 
+function applyListFormatToTextarea(btn, mode) {
+  const wrapper = btn.closest(".form-group, .card");
+  const ta = wrapper ? wrapper.querySelector("textarea") : null;
+  if (!ta) return;
+  const val = ta.value;
+  const start = ta.selectionStart ?? val.length;
+  const end = ta.selectionEnd ?? val.length;
+  const selected = val.slice(start, end);
+
+  if (selected.trim()) {
+    const lines = selected.split(/\r?\n/);
+    const formatted = lines
+      .map((line, i) => {
+        const clean = line.replace(/^\s*(?:\d+[\.\)]\s*|[•\-]\s*)/, "");
+        return mode === "number" ? `${i + 1}. ${clean}` : `• ${clean}`;
+      })
+      .join("\n");
+    ta.value = val.slice(0, start) + formatted + val.slice(end);
+  } else {
+    const prefix = val && !val.endsWith("\n") ? "\n" : "";
+    const existingNums = val.match(/^\s*(\d+)[\.\)]/gm);
+    const nextNum = existingNums ? existingNums.length + 1 : 1;
+    const insert = mode === "number" ? `${prefix}${nextNum}. ` : `${prefix}• `;
+    ta.value = val.slice(0, start) + insert + val.slice(end);
+    const pos = start + insert.length;
+    ta.focus();
+    ta.setSelectionRange(pos, pos);
+  }
+}
+
+function handleWordLikeEnter(e) {
+  if (e.key !== "Enter") return;
+  const ta = e.target;
+  const pos = ta.selectionStart;
+  const before = ta.value.slice(0, pos);
+  const lineStart = before.lastIndexOf("\n") + 1;
+  const currentLine = before.slice(lineStart);
+  const numMatch = currentLine.match(/^(\s*)(\d+)([\.\)])\s+(.*)$/);
+  const bulletMatch = currentLine.match(/^(\s*)([•\-])\s+(.*)$/);
+
+  if (numMatch) {
+    e.preventDefault();
+    if (!numMatch[4].trim()) {
+      ta.value = ta.value.slice(0, lineStart) + "\n" + ta.value.slice(pos);
+      ta.setSelectionRange(lineStart + 1, lineStart + 1);
+      return;
+    }
+    const next = `\n${numMatch[1]}${Number(numMatch[2]) + 1}${numMatch[3]} `;
+    ta.value = before + next + ta.value.slice(pos);
+    ta.setSelectionRange(pos + next.length, pos + next.length);
+  } else if (bulletMatch) {
+    e.preventDefault();
+    if (!bulletMatch[3].trim()) {
+      ta.value = ta.value.slice(0, lineStart) + "\n" + ta.value.slice(pos);
+      ta.setSelectionRange(lineStart + 1, lineStart + 1);
+      return;
+    }
+    const next = `\n${bulletMatch[1]}${bulletMatch[2]} `;
+    ta.value = before + next + ta.value.slice(pos);
+    ta.setSelectionRange(pos + next.length, pos + next.length);
+  }
+}
+
 function renderQuestionsBuilder() {
   const type = document.getElementById("taskType").value;
   const container = document.getElementById("questionsContainer");
+  const countInput = document.getElementById("questionCountInput");
+  if (countInput && type !== "upload") {
+    countInput.value = Math.max(1, builderQuestions.length);
+  }
   if (type === "upload") {
     container.innerHTML = "";
     return;
   }
+  const toolbarHtml = `
+    <span class="btn-group" style="margin-left:auto">
+      <button type="button" class="btn btn-sm btn-outline" style="padding:2px 8px;font-size:11.5px" onclick="applyListFormatToTextarea(this, 'number')">1. 2. 3.</button>
+      <button type="button" class="btn btn-sm btn-outline" style="padding:2px 8px;font-size:11.5px" onclick="applyListFormatToTextarea(this, 'bullet')">• Bullet</button>
+    </span>
+  `;
   container.innerHTML = builderQuestions
     .map((q, idx) => {
       const no = idx + 1;
@@ -701,8 +824,11 @@ function renderQuestionsBuilder() {
               <button type="button" class="btn btn-sm btn-red" onclick="removeQuestionRow(${idx})">Hapus</button>
             </div>
             <div class="form-group">
-              <label>Pertanyaan No. ${no} *</label>
-              <textarea class="qb-question" rows="2" placeholder="Tulis pertanyaan nomor ${no}..." required>${escapeHtml(q.question || "")}</textarea>
+              <div style="display:flex;align-items:center;gap:8px;margin-bottom:5px">
+                <label style="margin:0">Pertanyaan No. ${no} *</label>
+                ${toolbarHtml}
+              </div>
+              <textarea class="qb-question" rows="2" onkeydown="handleWordLikeEnter(event)" placeholder="Tulis pertanyaan nomor ${no}..." required>${escapeHtml(q.question || "")}</textarea>
             </div>
             <div class="form-row">
               <div class="form-group"><label>A.</label><input type="text" class="qb-opt-a" placeholder="Pilihan A" value="${escapeHtml(opts.A || "")}" required /></div>
@@ -729,12 +855,18 @@ function renderQuestionsBuilder() {
             <button type="button" class="btn btn-sm btn-red" onclick="removeQuestionRow(${idx})">Hapus</button>
           </div>
           <div class="form-group">
-            <label>Pertanyaan No. ${no} *</label>
-            <textarea class="qb-question" rows="2" placeholder="Tulis pertanyaan essay nomor ${no}..." required>${escapeHtml(q.question || "")}</textarea>
+            <div style="display:flex;align-items:center;gap:8px;margin-bottom:5px">
+              <label style="margin:0">Pertanyaan No. ${no} *</label>
+              ${toolbarHtml}
+            </div>
+            <textarea class="qb-question" rows="2" onkeydown="handleWordLikeEnter(event)" placeholder="Tulis pertanyaan essay nomor ${no}..." required>${escapeHtml(q.question || "")}</textarea>
           </div>
           <div class="form-group" style="margin-bottom:0">
-            <label>Kunci / Indikator Jawaban Benar (No. ${no})</label>
-            <textarea class="qb-key" rows="2" placeholder="Tulis poin jawaban benar yang diharapkan...">${escapeHtml(q.answer_key || "")}</textarea>
+            <div style="display:flex;align-items:center;gap:8px;margin-bottom:5px">
+              <label style="margin:0">Kunci / Indikator Jawaban Benar (No. ${no})</label>
+              ${toolbarHtml}
+            </div>
+            <textarea class="qb-key" rows="2" onkeydown="handleWordLikeEnter(event)" placeholder="Tulis poin jawaban benar yang diharapkan...">${escapeHtml(q.answer_key || "")}</textarea>
           </div>
         </div>
       `;
@@ -872,8 +1004,14 @@ function openSubmissionModal(assignmentId) {
       .map(
         (q, idx) => `
       <div class="card" style="padding:12px">
-        <label style="font-weight:700;display:block;margin-bottom:6px">${idx + 1}. ${escapeHtml(q.question)}</label>
-        <textarea class="sub-essay-ans" rows="3" required placeholder="Tulis jawaban Anda di sini..."></textarea>
+        <div style="display:flex;align-items:center;gap:8px;margin-bottom:6px">
+          <label style="font-weight:700;margin:0">${idx + 1}. ${escapeHtml(q.question)}</label>
+          <span class="btn-group" style="margin-left:auto">
+            <button type="button" class="btn btn-sm btn-outline" style="padding:2px 8px;font-size:11.5px" onclick="applyListFormatToTextarea(this, 'number')">1. 2. 3.</button>
+            <button type="button" class="btn btn-sm btn-outline" style="padding:2px 8px;font-size:11.5px" onclick="applyListFormatToTextarea(this, 'bullet')">• Bullet</button>
+          </span>
+        </div>
+        <textarea class="sub-essay-ans" rows="3" onkeydown="handleWordLikeEnter(event)" required placeholder="Tulis jawaban Anda di sini..."></textarea>
       </div>
     `
       )
@@ -980,6 +1118,9 @@ async function loadSubmissions() {
 
         return `
           <tr>
+            <td class="admin-only ${state.isAdmin ? "" : "hidden"}">
+              <input type="checkbox" class="sub-select-cb" value="${s.id}" onchange="updateBulkDeleteBtn()" />
+            </td>
             <td>
               <strong>${escapeHtml(s.student_name)}</strong>
               <div class="muted" style="font-size:12px">NIS: ${escapeHtml(s.student_nis)} • ${escapeHtml(s.student_class)}</div>
@@ -1003,8 +1144,45 @@ async function loadSubmissions() {
         `;
       })
       .join("");
+    const selectAllEl = document.getElementById("selectAllSubs");
+    if (selectAllEl) selectAllEl.checked = false;
+    updateBulkDeleteBtn();
   } catch (err) {
-    tbody.innerHTML = `<tr><td colspan="7" class="muted">${escapeHtml(err.message)}</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="8" class="muted">${escapeHtml(err.message)}</td></tr>`;
+  }
+}
+
+function toggleSelectAllSubs(master) {
+  document.querySelectorAll(".sub-select-cb").forEach((cb) => {
+    cb.checked = master.checked;
+  });
+  updateBulkDeleteBtn();
+}
+
+function updateBulkDeleteBtn() {
+  const btn = document.getElementById("btnBulkDeleteSubs");
+  if (!btn) return;
+  const checkedCount = document.querySelectorAll(".sub-select-cb:checked").length;
+  btn.textContent = `Hapus Terpilih (${checkedCount})`;
+  btn.disabled = checkedCount === 0;
+}
+
+async function bulkDeleteSubmissions() {
+  const ids = Array.from(document.querySelectorAll(".sub-select-cb:checked")).map((cb) => Number(cb.value));
+  if (!ids.length) return;
+  if (!confirm(`Yakin ingin menghapus ${ids.length} pengumpulan tugas siswa yang dipilih?`)) return;
+  try {
+    await api("/api/submissions/bulk-delete", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ids }),
+    });
+    showToast(`${ids.length} tugas siswa berhasil dihapus.`);
+    loadSubmissions();
+    loadAssignments();
+    loadDashboard();
+  } catch (err) {
+    showToast(err.message, true);
   }
 }
 
