@@ -27,6 +27,7 @@
   <nav class="nav-bar">
     <div class="container nav-tabs" id="mainNav">
       <button class="nav-tab active" data-tab="dashboard">Dashboard</button>
+      <button class="nav-tab" data-tab="students">Data Siswa</button>
       <button class="nav-tab" data-tab="inventory">Inventaris Bengkel</button>
       <button class="nav-tab" data-tab="documents">Dokumen Administrasi</button>
       <button class="nav-tab" data-tab="assignments">Tugas &amp; Soal (GDrive / GForm)</button>
@@ -62,9 +63,57 @@
       <div class="card mt-20">
         <div class="card-header">
           <h3>Tugas &amp; Soal Jatuh Tempo Terdekat</h3>
-          <button class="btn btn-sm btn-primary" onclick="switchTab('assignments')">Lihat Semua Tugas</button>
+          <div class="btn-group">
+            <button class="btn btn-sm btn-amber" onclick="switchTab('students')">Buka Data Siswa &amp; Rekap Tugas</button>
+            <button class="btn btn-sm btn-primary" onclick="switchTab('assignments')">Lihat Semua Tugas</button>
+          </div>
         </div>
         <div id="upcomingList" class="upcoming-list"></div>
+      </div>
+    </section>
+
+    <!-- DATA SISWA -->
+    <section id="tab-students" class="tab-panel">
+      <div class="section-head">
+        <div>
+          <h2>Data Siswa &amp; Rekap Tugas per Kelas</h2>
+          <p class="muted">Pilih kelas untuk melihat daftar siswa, status pengumpulan tugas (<strong style="color:var(--green)">✓</strong> sudah / <strong style="color:var(--red)">✗</strong> belum), dan nilai tiap tugas.</p>
+        </div>
+        <div class="btn-group admin-only hidden">
+          <a class="btn btn-outline" href="/api/students/template" download="Template_Data_Siswa_SMK.xlsx">Template Excel Siswa</a>
+          <label class="btn btn-primary" style="cursor:pointer;margin:0">
+            Import Data Siswa (Excel)
+            <input type="file" id="importStudentsFile" accept=".xlsx,.csv" class="hidden" onchange="importStudentsFromFile(event)" />
+          </label>
+          <button class="btn btn-amber" onclick="openStudentModal()">+ Tambah Siswa</button>
+        </div>
+      </div>
+
+      <div class="toolbar">
+        <select id="studentClassFilter" onchange="loadStudents()" style="min-width:240px;font-weight:600">
+          <option value="">-- Pilih Kelas TBSM --</option>
+          <option value="X TBSM 1">X TBSM 1</option>
+          <option value="X TBSM 2">X TBSM 2</option>
+          <option value="XI TBSM 1">XI TBSM 1</option>
+          <option value="XI TBSM 2">XI TBSM 2</option>
+          <option value="XII TBSM 1">XII TBSM 1</option>
+          <option value="XII TBSM 2">XII TBSM 2</option>
+        </select>
+      </div>
+
+      <div class="table-wrap">
+        <table>
+          <thead id="studentsTableHead">
+            <tr>
+              <th>No. Absen</th>
+              <th>Nama Siswa</th>
+              <th>Rekap Tugas &amp; Nilai</th>
+            </tr>
+          </thead>
+          <tbody id="studentsTableBody">
+            <tr><td colspan="3" class="muted">Silakan pilih kelas terlebih dahulu untuk menampilkan data siswa.</td></tr>
+          </tbody>
+        </table>
       </div>
     </section>
 
@@ -283,6 +332,47 @@
       </div>
     </section>
   </main>
+
+  <!-- MODAL TAMBAH SISWA -->
+  <div id="studentModal" class="modal hidden">
+    <div class="modal-card modal-sm">
+      <div class="modal-head">
+        <h3>Tambah Data Siswa</h3>
+        <button class="close-btn" onclick="closeModal('studentModal')">&times;</button>
+      </div>
+      <form id="studentForm" onsubmit="submitStudent(event)">
+        <div class="form-row">
+          <div class="form-group">
+            <label>No. Absen *</label>
+            <input type="number" id="stuAbsentNo" min="1" value="1" required />
+          </div>
+          <div class="form-group">
+            <label>NIS *</label>
+            <input type="text" id="stuNis" required placeholder="Contoh: 1001" />
+          </div>
+        </div>
+        <div class="form-group">
+          <label>Nama Lengkap Siswa *</label>
+          <input type="text" id="stuName" required placeholder="Nama lengkap siswa" />
+        </div>
+        <div class="form-group">
+          <label>Kelas *</label>
+          <select id="stuClass" required>
+            <option value="X TBSM 1">X TBSM 1</option>
+            <option value="X TBSM 2">X TBSM 2</option>
+            <option value="XI TBSM 1">XI TBSM 1</option>
+            <option value="XI TBSM 2">XI TBSM 2</option>
+            <option value="XII TBSM 1">XII TBSM 1</option>
+            <option value="XII TBSM 2">XII TBSM 2</option>
+          </select>
+        </div>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-outline" onclick="closeModal('studentModal')">Batal</button>
+          <button type="submit" class="btn btn-primary">Simpan Siswa</button>
+        </div>
+      </form>
+    </div>
+  </div>
 
   <!-- MODAL LOGIN ADMIN -->
   <div id="loginModal" class="modal hidden">

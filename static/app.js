@@ -129,6 +129,7 @@ function switchTab(tabName) {
     p.classList.toggle("active", p.id === `tab-${tabName}`);
   });
   if (tabName === "dashboard") loadDashboard();
+  if (tabName === "students") loadStudents();
   if (tabName === "inventory") {
     loadInventory();
     loadLoans();
@@ -1635,6 +1636,131 @@ async function submitAiSetting(e) {
   }
 }
 
+// --- DATA SISWA & REKAP TUGAS ---
+async function loadStudents() {
+  const cls = document.getElementById("studentClassFilter").value;
+  const thead = document.getElementById("studentsTableHead");
+  const tbody = document.getElementById("studentsTableBody");
+
+  if (!cls) {
+    thead.innerHTML = `<tr><th>No. Absen</th><th>Nama Siswa</th><th>Rekap Tugas &amp; Nilai</th></tr>`;
+    tbody.innerHTML = `<tr><td colspan="3" class="muted">Silakan pilih kelas terlebih dahulu untuk menampilkan data siswa.</td></tr>`;
+    return;
+  }
+
+  try {
+    const data = await api(`/api/students?class_name=${encodeURIComponent(cls)}`);
+    const students = data.students || [];
+    const tasks = data.assignments || [];
+
+    const taskHeaders = tasks
+      .map((t) => `<th style="min-width:140px">${escapeHtml(t.title)}<div class="muted" style="font-size:11px;font-weight:500">${escapeHtml(t.subject)}</div></th>`)
+      .join("");
+
+    thead.innerHTML = `
+      <tr>
+        <th style="width:90px">No. Absen</th>
+        <th>Nama Siswa</th>
+        ${state.isAdmin ? "<th>NIS</th>" : ""}
+        ${tasks.length ? taskHeaders : "<th>Tugas</th>"}
+        ${state.isAdmin ? "<th>Aksi</th>" : ""}
+      </tr>
+    `;
+
+    const colCount = 2 + (state.isAdmin ? 2 : 0) + Math.max(1, tasks.length);
+    if (!students.length) {
+      tbody.innerHTML = `<tr><td colspan="${colCount}" class="muted">Belum ada data siswa di kelas ${escapeHtml(cls)}. Admin dapat mengimpor data siswa via Excel.</td></tr>`;
+      return;
+    }
+
+    tbody.innerHTML = students
+      .map((st) => {
+        const taskCells = tasks.length
+          ? st.task_statuses
+              .map((ts) =>
+                ts.submitted
+                  ? `<td><span class="badge badge-green">✓ ${ts.score !== null && ts.score !== undefined ? `Nilai: ${ts.score}` : "Sudah Kumpul"}</span></td>`
+                  : `<td><span class="badge badge-red">✗ Belum</span></td>`
+              )
+              .join("")
+          : `<td class="muted">-</td>`;
+
+        return `
+          <tr>
+            <td><strong>${st.absent_no}</strong></td>
+            <td><strong>${escapeHtml(st.name)}</strong></td>
+            ${state.isAdmin ? `<td>${escapeHtml(st.nis || "-")}</td>` : ""}
+            ${taskCells}
+            ${
+              state.isAdmin
+                ? `<td><button class="btn btn-sm btn-red" onclick="deleteStudent(${st.id})">Hapus</button></td>`
+                : ""
+            }
+          </tr>
+        `;
+      })
+      .join("");
+  } catch (err) {
+    tbody.innerHTML = `<tr><td colspan="4" class="muted">${escapeHtml(err.message)}</td></tr>`;
+  }
+}
+
+function openStudentModal() {
+  document.getElementById("studentForm").reset();
+  const curClass = document.getElementById("studentClassFilter").value;
+  if (curClass) document.getElementById("stuClass").value = curClass;
+  openModal("studentModal");
+}
+
+async function submitStudent(e) {
+  e.preventDefault();
+  try {
+    await api("/api/students", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        absent_no: Number(document.getElementById("stuAbsentNo").value),
+        nis: document.getElementById("stuNis").value,
+        name: document.getElementById("stuName").value,
+        class_name: document.getElementById("stuClass").value,
+      }),
+    });
+    showToast("Data siswa berhasil ditambahkan.");
+    closeModal("studentModal");
+    document.getElementById("studentClassFilter").value = document.getElementById("stuClass").value;
+    loadStudents();
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
+async function deleteStudent(id) {
+  if (!confirm("Yakin ingin menghapus data siswa ini?")) return;
+  try {
+    await api(`/api/students/${id}`, { method: "DELETE" });
+    showToast("Data siswa dihapus.");
+    loadStudents();
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
+async function importStudentsFromFile(e) {
+  const file = e.target.files[0];
+  if (!file) return;
+  const fd = new FormData();
+  fd.append("file", file);
+  try {
+    const res = await api("/api/students/import", { method: "POST", body: fd });
+    showToast(`Berhasil mengimpor ${res.imported} data siswa dari Excel.`);
+    loadStudents();
+  } catch (err) {
+    showToast(err.message, true);
+  } finally {
+    e.target.value = "";
+  }
+}
+
 // --- AUTH ---
 async function submitLogin(e) {
   e.preventDefault();
@@ -1653,6 +1779,7 @@ async function submitLogin(e) {
     closeModal("loginModal");
     showToast("Berhasil login sebagai Admin.");
     loadAnnouncements();
+    loadStudents();
     loadInventory();
     loadLoans();
     loadStockOpnames();
@@ -1670,6 +1797,7 @@ async function logoutAdmin() {
   state.admin = null;
   applyAuthUI();
   showToast("Anda telah keluar dari mode Admin.");
+  loadStudents();
   loadInventory();
   loadLoans();
   loadDocuments();
