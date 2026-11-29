@@ -2130,36 +2130,66 @@ class BengkelHandler(BaseHTTPRequestHandler):
             "dalam era", "secara keseluruhan", "tidak dapat dipungkiri", "berperan penting",
             "dapat disimpulkan", "merupakan salah satu", "secara signifikan", "dengan demikian",
             "hal ini menunjukkan bahwa", "berdasarkan hal tersebut", "pada dasarnya",
+            "secara efektif", "secara efisien", "secara optimal", "secara berkala",
+            "secara umum", "pada umumnya", "dalam konteks", "perlu diperhatikan",
+            "memastikan bahwa", "bertujuan untuk", "berfungsi untuk", "dapat membantu",
+            "sangat penting", "antara lain", "sebagai berikut", "terdapat beberapa",
+            "berbagai macam", "dengan kata lain", "seiring dengan", "di sisi lain",
+            "tidak hanya", "melainkan juga", "meningkatkan efisiensi", "menjaga performa",
+            "berikut adalah", "komponen utama", "secara menyeluruh", "hal ini dikarenakan",
             "in conclusion", "furthermore", "moreover", "it is important to note",
         ]
+        ai_starters = (
+            "selain itu", "oleh karena itu", "dengan demikian", "kesimpulannya",
+            "hal ini", "proses ini", "tahapan ini", "berikut", "pada dasarnya",
+            "secara umum", "di sisi lain", "selanjutnya", "pertama", "kedua", "ketiga",
+        )
         lower_text = text.lower()
         phrase_hits = sum(lower_text.count(p) for p in ai_phrases)
         phrase_density = (phrase_hits / max(1, len(words))) * 100.0
 
-        # Sentence length uniformity (low variance = more AI-like)
-        uniformity_score = 0.0
+        # Sentence-level AI pattern ratio (strict)
+        ai_flagged_sents = 0
+        colon_header_hits = 0
+        for s in raw_sentences:
+            sl = s.lower().strip()
+            if re.match(r"^(?:\d+[\.\)]\s*)?[a-zA-Z0-9\s]{3,35}:\s+\S+", s.strip()):
+                colon_header_hits += 1
+            if any(p in sl for p in ai_phrases) or sl.startswith(ai_starters):
+                ai_flagged_sents += 1
+        ai_sent_ratio = (ai_flagged_sents / max(1, len(raw_sentences)))
+        structure_bonus = min(20.0, colon_header_hits * 5.0)
+
+        # Sentence length uniformity (low variance / strict burstiness check)
+        uniformity_score = 12.0
         avg_len = 0.0
-        if len(raw_sentences) >= 3:
+        if len(raw_sentences) >= 2:
             lens = [len(s.split()) for s in raw_sentences]
             avg_len = sum(lens) / len(lens)
             var = sum((l - avg_len) ** 2 for l in lens) / len(lens)
             std = var ** 0.5
             cv = std / max(1.0, avg_len)
-            if cv < 0.25:
-                uniformity_score = 35.0
-            elif cv < 0.45:
-                uniformity_score = 20.0
+            if cv < 0.35:
+                uniformity_score = 38.0
+            elif cv < 0.55:
+                uniformity_score = 26.0
+            elif cv < 0.70:
+                uniformity_score = 16.0
             else:
                 uniformity_score = 8.0
 
+        # Lexical & n-gram repetition
         ngrams = [tuple(words[i:i + 4]) for i in range(max(0, len(words) - 3))]
         unique_ratio = (len(set(ngrams)) / len(ngrams)) if ngrams else 1.0
-        rep_penalty = max(0.0, (1.0 - unique_ratio) * 60.0)
+        rep_penalty = max(0.0, (1.0 - unique_ratio) * 75.0)
+        ttr = len(set(words)) / max(1, len(words))
+        low_ttr_bonus = 12.0 if (len(words) >= 40 and ttr < 0.58) else 0.0
 
-        ai_score = int(min(98, max(5, round(uniformity_score + min(45.0, phrase_density * 18.0) + rep_penalty))))
+        phrase_score = min(48.0, (phrase_density * 24.0) + (ai_sent_ratio * 35.0))
+        ai_score = int(min(99, max(8, round(uniformity_score + phrase_score + rep_penalty + low_ttr_bonus + structure_bonus))))
         ai_notes = (
-            f"Terdeteksi {phrase_hits} frasa pola AI, keragaman struktur kalimat "
-            f"{'seragam' if uniformity_score >= 30 else 'cukup alami'} (Skor AI: {ai_score}%)."
+            f"Deteksi Ketat: {phrase_hits} frasa pola AI ({ai_flagged_sents}/{len(raw_sentences)} kalimat terindikasi), "
+            f"struktur kalimat {'sangat seragam' if uniformity_score >= 30 else 'cukup terstruktur'} (Skor AI: {ai_score}%)."
         )
 
         # 2. Plagiarism checker against ALL other students' sidang_submissions
@@ -2214,7 +2244,11 @@ class BengkelHandler(BaseHTTPRequestHandler):
             s_ngrams = {tuple(s_words[i:i + 4]) for i in range(max(0, len(s_words) - 3))}
 
             matched_ai_phrases = [p for p in ai_phrases if p in s_lower]
-            is_ai = bool(matched_ai_phrases) or (uniformity_score >= 30 and avg_len > 0 and abs(len(s.split()) - avg_len) <= 2)
+            is_ai = (
+                bool(matched_ai_phrases)
+                or s_lower.strip().startswith(ai_starters)
+                or (uniformity_score >= 30 and avg_len > 0 and abs(len(s.split()) - avg_len) <= 3 and len(s.split()) >= 8)
+            )
 
             plag_owner = ""
             if s_ngrams:
