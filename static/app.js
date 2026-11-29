@@ -160,13 +160,11 @@ async function loadBranding() {
     const res = await api("/api/branding");
     const box = document.getElementById("brandLogoBox");
     if (!box) return;
-    if (res.logo_url) {
-      box.style.background = "transparent";
-      box.style.padding = "0";
-      box.innerHTML = `<img src="${escapeHtml(res.logo_url)}" alt="Logo SMK" style="width:48px;height:48px;object-fit:contain;border-radius:10px;background:#fff;padding:2px" />`;
-    } else {
-      box.innerHTML = "SMK";
-    }
+    const logoSrc = res.logo_url || "/static/logo.jpg";
+    box.style.background = "transparent";
+    box.style.padding = "0";
+    box.style.width = "auto";
+    box.innerHTML = `<img src="${escapeHtml(logoSrc)}" alt="Logo TbsmPride" style="height:48px;width:auto;max-width:120px;object-fit:contain;border-radius:8px;background:#fff;padding:3px 6px" />`;
   } catch {
     // ignore
   }
