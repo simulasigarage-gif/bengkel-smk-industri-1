@@ -1146,19 +1146,36 @@ function openDetailGradeModal(sub) {
   const scoreText = sub.score !== null && sub.score !== undefined ? `${sub.score}` : "-";
   const detailsHtml = details.length
     ? details
-        .map(
-          (d) => `
+        .map((d) => {
+          const sim = d.similarity_pct !== undefined && d.similarity_pct !== null ? d.similarity_pct : d.score;
+          const barColor = sim >= 70 ? "#16a34a" : sim >= 40 ? "#f59e0b" : "#dc2626";
+          const matchedKw = Array.isArray(d.matched_keywords) && d.matched_keywords.length
+            ? `<span class="badge badge-green">Cocok: ${escapeHtml(d.matched_keywords.join(", "))}</span>`
+            : "";
+          const missingKw = Array.isArray(d.missing_keywords) && d.missing_keywords.length
+            ? `<span class="badge badge-red">Belum ada: ${escapeHtml(d.missing_keywords.join(", "))}</span>`
+            : "";
+          return `
         <div class="report-detail-item">
-          <div style="display:flex;justify-content:space-between;gap:8px;margin-bottom:4px">
+          <div style="display:flex;justify-content:space-between;gap:8px;margin-bottom:6px;flex-wrap:wrap">
             <strong>Soal #${d.no}: ${escapeHtml(d.question || "-")}</strong>
-            <span class="badge ${d.score >= 70 ? "badge-green" : d.score >= 40 ? "badge-amber" : "badge-red"}">Skor: ${d.score}</span>
+            <div class="badges">
+              <span class="badge badge-blue">Similarity: ${sim}%</span>
+              <span class="badge ${d.score >= 70 ? "badge-green" : d.score >= 40 ? "badge-amber" : "badge-red"}">Skor: ${d.score}/100</span>
+            </div>
+          </div>
+          <div style="background:#e2e8f0;height:8px;border-radius:999px;overflow:hidden;margin-bottom:8px">
+            <div style="width:${Math.max(0, Math.min(100, sim))}%;height:100%;background:${barColor}"></div>
           </div>
           <div><strong>Jawaban Siswa:</strong> ${escapeHtml(d.student_answer || "-")}</div>
           ${d.correct_answer ? `<div><strong>Kunci Benar:</strong> ${escapeHtml(d.correct_answer)}</div>` : ""}
+          ${d.answer_key ? `<div><strong>Kunci / Indikator:</strong> ${escapeHtml(d.answer_key)}</div>` : ""}
+          ${matchedKw || missingKw ? `<div class="badges" style="margin-top:6px">${matchedKw}${missingKw}</div>` : ""}
+          ${d.formula ? `<div style="margin-top:5px;font-size:12.5px;color:#1e3a8a"><strong>Perhitungan:</strong> ${escapeHtml(d.formula)}</div>` : ""}
           <div class="muted" style="margin-top:3px"><strong>Alasan Penilaian:</strong> ${escapeHtml(d.reason || "-")}</div>
         </div>
-      `
-        )
+      `;
+        })
         .join("")
     : `<div class="report-detail-item"><strong>Catatan / Alasan Penilaian:</strong><br/>${escapeHtml(sub.feedback || (sub.score !== null ? "Dinilai manual oleh Guru/Pemeriksa." : "Menunggu penilaian dari Guru/Pemeriksa."))}</div>`;
 
@@ -1220,9 +1237,9 @@ function downloadGradeJpg() {
 
   const canvas = document.createElement("canvas");
   const width = 900;
-  const estHeight = 380 + Math.max(1, details.length) * 145;
+  const estHeight = 400 + Math.max(1, details.length) * 185;
   canvas.width = width;
-  canvas.height = Math.max(600, estHeight);
+  canvas.height = Math.max(640, estHeight);
   const ctx = canvas.getContext("2d");
 
   ctx.fillStyle = "#ffffff";
@@ -1278,17 +1295,31 @@ function downloadGradeJpg() {
     y = wrapCanvasText(ctx, "Penilaian dilakukan secara menyeluruh pada tugas yang dikumpulkan.", 30, y, width - 60, 20);
   } else {
     details.forEach((d) => {
+      const sim = d.similarity_pct !== undefined && d.similarity_pct !== null ? d.similarity_pct : d.score;
       ctx.strokeStyle = "#cbd5e1";
-      ctx.strokeRect(30, y - 16, width - 60, 118);
+      ctx.strokeRect(30, y - 16, width - 60, 155);
       ctx.fillStyle = "#0b162c";
       ctx.font = "bold 14px Segoe UI, sans-serif";
-      ctx.fillText(`Soal #${d.no} (Skor: ${d.score})`, 44, y + 6);
+      ctx.fillText(`Soal #${d.no} — Skor: ${d.score}/100 | Similarity: ${sim}%`, 44, y + 6);
+
+      // Similarity bar
+      ctx.fillStyle = "#e2e8f0";
+      ctx.fillRect(44, y + 14, width - 88, 7);
+      ctx.fillStyle = sim >= 70 ? "#16a34a" : sim >= 40 ? "#f59e0b" : "#dc2626";
+      ctx.fillRect(44, y + 14, Math.round(((width - 88) * Math.max(0, Math.min(100, sim))) / 100), 7);
+
       ctx.fillStyle = "#334155";
       ctx.font = "13px Segoe UI, sans-serif";
-      let iy = wrapCanvasText(ctx, `Pertanyaan: ${d.question || "-"}`, 44, y + 26, width - 88, 18);
-      iy = wrapCanvasText(ctx, `Jawaban: ${d.student_answer || "-"}${d.correct_answer ? ` | Kunci: ${d.correct_answer}` : ""}`, 44, iy, width - 88, 18);
+      let iy = wrapCanvasText(ctx, `Pertanyaan: ${d.question || "-"}`, 44, y + 38, width - 88, 18);
+      const keyLabel = d.correct_answer || d.answer_key || "-";
+      iy = wrapCanvasText(ctx, `Jawaban Siswa: ${d.student_answer || "-"} | Kunci/Indikator: ${keyLabel}`, 44, iy, width - 88, 18);
+      if (d.formula) {
+        ctx.fillStyle = "#1e3a8a";
+        iy = wrapCanvasText(ctx, `Perhitungan: ${d.formula}`, 44, iy, width - 88, 18);
+      }
+      ctx.fillStyle = "#475569";
       wrapCanvasText(ctx, `Alasan: ${d.reason || "-"}`, 44, iy, width - 88, 18);
-      y += 130;
+      y += 170;
     });
   }
 
