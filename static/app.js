@@ -1,0 +1,750 @@
+const state = {
+  isAdmin: false,
+  admin: null,
+  inventory: [],
+  assignments: [],
+};
+
+function escapeHtml(str) {
+  return String(str ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function showToast(msg, isError = false) {
+  const el = document.getElementById("toast");
+  el.textContent = msg;
+  el.className = "toast" + (isError ? " error" : "");
+  el.classList.remove("hidden");
+  clearTimeout(showToast._timer);
+  showToast._timer = setTimeout(() => el.classList.add("hidden"), 3500);
+}
+
+async function api(url, options = {}) {
+  const res = await fetch(url, options);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.error || "Terjadi kesalahan pada server.");
+  }
+  return data;
+}
+
+function openModal(id) {
+  document.getElementById(id).classList.remove("hidden");
+}
+
+function closeModal(id) {
+  document.getElementById(id).classList.add("hidden");
+}
+
+function formatDateTime(isoStr) {
+  if (!isoStr) return "-";
+  const d = new Date(isoStr);
+  if (Number.isNaN(d.getTime())) return isoStr;
+  return d.toLocaleString("id-ID", {
+    day: "2-digit",
+    month: "short",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+function getDeadlineBadge(dueDateStr, allowLate) {
+  const now = new Date();
+  const due = new Date(dueDateStr);
+  const diffMs = due - now;
+  if (Number.isNaN(due.getTime())) {
+    return { text: dueDateStr, cls: "badge", closed: false };
+  }
+  if (diffMs < 0) {
+    return allowLate
+      ? { text: "Lewat Jatuh Tempo (Masih Dibuka)", cls: "badge badge-amber", closed: false }
+      : { text: "Jatuh Tempo Berakhir (Ditutup)", cls: "badge badge-red", closed: true };
+  }
+  const hours = Math.floor(diffMs / 3600000);
+  const days = Math.floor(hours / 24);
+  if (days >= 1) {
+    return { text: `Aktif • Sisa ${days} hari ${hours % 24} jam`, cls: "badge badge-green", closed: false };
+  }
+  const mins = Math.floor((diffMs % 3600000) / 60000);
+  return { text: `Segera Berakhir • ${hours}j ${mins}m lagi`, cls: "badge badge-amber", closed: false };
+}
+
+function updateClock() {
+  const el = document.getElementById("serverClock");
+  if (el) {
+    el.textContent = new Date().toLocaleString("id-ID", {
+      weekday: "short",
+      day: "2-digit",
+      month: "short",
+      year: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+  }
+}
+
+function applyAuthUI() {
+  const roleBadge = document.getElementById("roleBadge");
+  const btnLogin = document.getElementById("btnLoginModal");
+  const btnLogout = document.getElementById("btnLogout");
+  const studentNisBox = document.getElementById("studentNisBox");
+
+  document.querySelectorAll(".admin-only").forEach((el) => {
+    el.classList.toggle("hidden", !state.isAdmin);
+  });
+
+  if (state.isAdmin) {
+    roleBadge.textContent = `Admin: ${state.admin?.full_name || state.admin?.username}`;
+    roleBadge.className = "role-pill role-admin";
+    btnLogin.classList.add("hidden");
+    btnLogout.classList.remove("hidden");
+    studentNisBox.classList.add("hidden");
+  } else {
+    roleBadge.textContent = "Mode Siswa / Publik";
+    roleBadge.className = "role-pill role-public";
+    btnLogin.classList.remove("hidden");
+    btnLogout.classList.add("hidden");
+    studentNisBox.classList.remove("hidden");
+  }
+}
+
+async function checkAuth() {
+  const data = await api("/api/me");
+  state.isAdmin = data.authenticated;
+  state.admin = data.admin;
+  applyAuthUI();
+}
+
+function switchTab(tabName) {
+  document.querySelectorAll(".nav-tab").forEach((b) => {
+    b.classList.toggle("active", b.dataset.tab === tabName);
+  });
+  document.querySelectorAll(".tab-panel").forEach((p) => {
+    p.classList.toggle("active", p.id === `tab-${tabName}`);
+  });
+  if (tabName === "dashboard") loadDashboard();
+  if (tabName === "inventory") {
+    loadInventory();
+    loadLoans();
+  }
+  if (tabName === "documents") loadDocuments();
+  if (tabName === "assignments") {
+    loadAssignments();
+    loadSubmissions();
+  }
+}
+
+function switchSubtab(section, targetId, btn) {
+  const root = document.getElementById(`tab-${section}`);
+  root.querySelectorAll(".subtab").forEach((b) => b.classList.remove("active"));
+  btn.classList.add("active");
+  root.querySelectorAll(".subtab-panel").forEach((p) => p.classList.remove("active"));
+  document.getElementById(`sub-${targetId}`).classList.add("active");
+}
+
+// --- DASHBOARD ---
+async function loadDashboard() {
+  const data = await api("/api/dashboard");
+  const s = data.stats;
+  document.getElementById("statsGrid").innerHTML = `
+    <div class="stat-card">
+      <div class="stat-label">Jenis Barang Bengkel</div>
+      <div class="stat-value">${s.total_items}</div>
+      <div class="stat-sub">Total stok: ${s.total_stock} unit • Perlu cek: ${s.damaged_items}</div>
+    </div>
+    <div class="stat-card amber">
+      <div class="stat-label">Alat Sedang Dipinjam</div>
+      <div class="stat-value">${s.active_loans}</div>
+      <div class="stat-sub">Peminjaman praktik aktif</div>
+    </div>
+    <div class="stat-card green">
+      <div class="stat-label">Dokumen Administrasi</div>
+      <div class="stat-value">${s.total_docs}</div>
+      <div class="stat-sub">SOP, Jadwal &amp; Arsip Bengkel</div>
+    </div>
+    <div class="stat-card ${s.active_tasks > 0 ? "" : "red"}">
+      <div class="stat-label">Tugas Aktif</div>
+      <div class="stat-value">${s.active_tasks} / ${s.total_tasks}</div>
+      <div class="stat-sub">Total pengumpulan masuk: ${s.total_submissions}</div>
+    </div>
+  `;
+
+  const list = document.getElementById("upcomingList");
+  if (!data.upcoming_assignments.length) {
+    list.innerHTML = `<p class="muted">Belum ada tugas yang dibuat.</p>`;
+    return;
+  }
+  list.innerHTML = data.upcoming_assignments
+    .map((a) => {
+      const badge = getDeadlineBadge(a.due_date, true);
+      return `
+        <div class="upcoming-row">
+          <div>
+            <strong>${escapeHtml(a.title)}</strong>
+            <div class="muted">${escapeHtml(a.subject)} • ${escapeHtml(a.class_name)}</div>
+          </div>
+          <div style="text-align:right">
+            <span class="${badge.cls}">${badge.text}</span>
+            <div class="muted" style="font-size:12px;margin-top:4px">Jatuh tempo: ${formatDateTime(a.due_date)}</div>
+          </div>
+        </div>
+      `;
+    })
+    .join("");
+}
+
+// --- INVENTORY ---
+async function loadInventory() {
+  const q = encodeURIComponent(document.getElementById("invSearch").value.trim());
+  const cat = encodeURIComponent(document.getElementById("invCategoryFilter").value);
+  const rows = await api(`/api/inventory?q=${q}&category=${cat}`);
+  state.inventory = rows;
+
+  const tbody = document.getElementById("inventoryTableBody");
+  if (!rows.length) {
+    tbody.innerHTML = `<tr><td colspan="7" class="muted">Tidak ada data barang inventaris.</td></tr>`;
+    return;
+  }
+  tbody.innerHTML = rows
+    .map((item) => {
+      const condCls =
+        item.condition === "Baik"
+          ? "badge-green"
+          : item.condition === "Perlu Perbaikan"
+          ? "badge-amber"
+          : "badge-red";
+      return `
+        <tr>
+          <td><strong>${escapeHtml(item.code)}</strong></td>
+          <td>
+            <div><strong>${escapeHtml(item.name)}</strong></div>
+            ${item.notes ? `<div class="muted" style="font-size:12px">${escapeHtml(item.notes)}</div>` : ""}
+          </td>
+          <td><span class="badge badge-blue">${escapeHtml(item.category)}</span></td>
+          <td><strong>${item.quantity}</strong> ${escapeHtml(item.unit)}</td>
+          <td><span class="badge ${condCls}">${escapeHtml(item.condition)}</span></td>
+          <td>${escapeHtml(item.location || "-")}</td>
+          <td class="admin-only ${state.isAdmin ? "" : "hidden"}">
+            <div class="btn-group">
+              <button class="btn btn-sm btn-outline" onclick='openInventoryModal(${JSON.stringify(item)})'>Edit</button>
+              <button class="btn btn-sm btn-red" onclick="deleteInventory(${item.id})">Hapus</button>
+            </div>
+          </td>
+        </tr>
+      `;
+    })
+    .join("");
+}
+
+function openInventoryModal(item = null) {
+  document.getElementById("invId").value = item ? item.id : "";
+  document.getElementById("inventoryModalTitle").textContent = item ? "Edit Barang Inventaris" : "Tambah Barang Inventaris";
+  document.getElementById("invCode").value = item ? item.code : "";
+  document.getElementById("invName").value = item ? item.name : "";
+  document.getElementById("invCategory").value = item ? item.category : "Alat Tangan";
+  document.getElementById("invQty").value = item ? item.quantity : 1;
+  document.getElementById("invUnit").value = item ? item.unit : "Unit";
+  document.getElementById("invCondition").value = item ? item.condition : "Baik";
+  document.getElementById("invLocation").value = item ? item.location : "";
+  document.getElementById("invNotes").value = item ? item.notes : "";
+  openModal("inventoryModal");
+}
+
+async function submitInventory(e) {
+  e.preventDefault();
+  const id = document.getElementById("invId").value;
+  const payload = {
+    code: document.getElementById("invCode").value,
+    name: document.getElementById("invName").value,
+    category: document.getElementById("invCategory").value,
+    quantity: Number(document.getElementById("invQty").value),
+    unit: document.getElementById("invUnit").value,
+    condition: document.getElementById("invCondition").value,
+    location: document.getElementById("invLocation").value,
+    notes: document.getElementById("invNotes").value,
+  };
+  try {
+    if (id) {
+      await api(`/api/inventory/${id}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      showToast("Barang inventaris diperbarui.");
+    } else {
+      await api("/api/inventory", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      showToast("Barang inventaris ditambahkan.");
+    }
+    closeModal("inventoryModal");
+    loadInventory();
+    loadDashboard();
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
+async function deleteInventory(id) {
+  if (!confirm("Yakin ingin menghapus barang ini dari inventaris?")) return;
+  try {
+    await api(`/api/inventory/${id}`, { method: "DELETE" });
+    showToast("Barang dihapus.");
+    loadInventory();
+    loadDashboard();
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
+// --- LOANS ---
+async function loadLoans() {
+  const rows = await api("/api/loans");
+  const tbody = document.getElementById("loansTableBody");
+  if (!rows.length) {
+    tbody.innerHTML = `<tr><td colspan="7" class="muted">Belum ada catatan peminjaman alat.</td></tr>`;
+    return;
+  }
+  tbody.innerHTML = rows
+    .map((l) => {
+      const isReturned = l.status === "Dikembalikan";
+      return `
+        <tr>
+          <td><strong>${escapeHtml(l.borrower_name)}</strong></td>
+          <td>${escapeHtml(l.borrower_class)}</td>
+          <td>${escapeHtml(l.item_code)} — ${escapeHtml(l.item_name)}</td>
+          <td>${l.quantity} ${escapeHtml(l.item_unit)}</td>
+          <td>${formatDateTime(l.loan_date)}</td>
+          <td>
+            <span class="badge ${isReturned ? "badge-green" : "badge-amber"}">${escapeHtml(l.status)}</span>
+            ${l.return_date ? `<div class="muted" style="font-size:11.5px">Kembali: ${formatDateTime(l.return_date)}</div>` : ""}
+          </td>
+          <td class="admin-only ${state.isAdmin ? "" : "hidden"}">
+            ${!isReturned ? `<button class="btn btn-sm btn-green" onclick="returnLoan(${l.id})">Tandai Kembali</button>` : "-"}
+          </td>
+        </tr>
+      `;
+    })
+    .join("");
+}
+
+function openLoanModal() {
+  const select = document.getElementById("loanInventoryId");
+  select.innerHTML = state.inventory
+    .filter((i) => i.quantity > 0)
+    .map((i) => `<option value="${i.id}">${escapeHtml(i.code)} - ${escapeHtml(i.name)} (Stok: ${i.quantity})</option>`)
+    .join("");
+  document.getElementById("loanForm").reset();
+  openModal("loanModal");
+}
+
+async function submitLoan(e) {
+  e.preventDefault();
+  try {
+    await api("/api/loans", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        inventory_id: Number(document.getElementById("loanInventoryId").value),
+        borrower_name: document.getElementById("loanBorrower").value,
+        borrower_class: document.getElementById("loanClass").value,
+        quantity: Number(document.getElementById("loanQty").value),
+        notes: document.getElementById("loanNotes").value,
+      }),
+    });
+    showToast("Peminjaman alat dicatat.");
+    closeModal("loanModal");
+    loadInventory();
+    loadLoans();
+    loadDashboard();
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
+async function returnLoan(id) {
+  try {
+    await api(`/api/loans/${id}/return`, { method: "PUT" });
+    showToast("Alat ditandai sudah dikembalikan.");
+    loadInventory();
+    loadLoans();
+    loadDashboard();
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
+// --- DOCUMENTS ---
+async function loadDocuments() {
+  const q = encodeURIComponent(document.getElementById("docSearch").value.trim());
+  const cat = encodeURIComponent(document.getElementById("docCategoryFilter").value);
+  const rows = await api(`/api/documents?q=${q}&category=${cat}`);
+  const grid = document.getElementById("documentsGrid");
+  if (!rows.length) {
+    grid.innerHTML = `<div class="card muted">Belum ada dokumen administrasi yang sesuai.</div>`;
+    return;
+  }
+  grid.innerHTML = rows
+    .map(
+      (doc) => `
+      <div class="item-card">
+        <div>
+          <div class="badges mb-12">
+            <span class="badge badge-blue">${escapeHtml(doc.category)}</span>
+            <span class="badge">${formatDateTime(doc.created_at)}</span>
+          </div>
+          <h3>${escapeHtml(doc.title)}</h3>
+          <p class="muted" style="margin-top:6px">${escapeHtml(doc.description || "Dokumen arsip bengkel sekolah.")}</p>
+        </div>
+        <div class="btn-group">
+          ${doc.file_path ? `<a class="btn btn-sm btn-primary" href="${escapeHtml(doc.file_path)}" target="_blank" download="${escapeHtml(doc.file_name || "")}">Unduh File</a>` : ""}
+          ${doc.gdrive_url ? `<a class="btn btn-sm btn-outline" href="${escapeHtml(doc.gdrive_url)}" target="_blank" rel="noopener">Buka Google Drive</a>` : ""}
+          <button class="btn btn-sm btn-red admin-only ${state.isAdmin ? "" : "hidden"}" onclick="deleteDocument(${doc.id})">Hapus</button>
+        </div>
+      </div>
+    `
+    )
+    .join("");
+}
+
+function openDocumentModal() {
+  document.getElementById("documentForm").reset();
+  openModal("documentModal");
+}
+
+async function submitDocument(e) {
+  e.preventDefault();
+  const fd = new FormData();
+  fd.append("title", document.getElementById("docTitle").value);
+  fd.append("category", document.getElementById("docCategory").value);
+  fd.append("gdrive_url", document.getElementById("docGdrive").value);
+  fd.append("description", document.getElementById("docDesc").value);
+  const file = document.getElementById("docFile").files[0];
+  if (file) fd.append("file", file);
+
+  try {
+    await api("/api/documents", { method: "POST", body: fd });
+    showToast("Dokumen administrasi tersimpan.");
+    closeModal("documentModal");
+    loadDocuments();
+    loadDashboard();
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
+async function deleteDocument(id) {
+  if (!confirm("Yakin ingin menghapus dokumen ini?")) return;
+  try {
+    await api(`/api/documents/${id}`, { method: "DELETE" });
+    showToast("Dokumen dihapus.");
+    loadDocuments();
+    loadDashboard();
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
+// --- ASSIGNMENTS ---
+async function loadAssignments() {
+  const rows = await api("/api/assignments");
+  state.assignments = rows;
+
+  const filterSelect = document.getElementById("adminSubTaskFilter");
+  filterSelect.innerHTML =
+    `<option value="">Semua Tugas</option>` +
+    rows.map((a) => `<option value="${a.id}">${escapeHtml(a.title)} (${escapeHtml(a.class_name)})</option>`).join("");
+
+  const grid = document.getElementById("assignmentsGrid");
+  if (!rows.length) {
+    grid.innerHTML = `<div class="card muted">Belum ada tugas atau soal yang diberikan.</div>`;
+    return;
+  }
+
+  grid.innerHTML = rows
+    .map((a) => {
+      const dl = getDeadlineBadge(a.due_date, a.allow_late);
+      return `
+        <div class="item-card">
+          <div>
+            <div class="badges mb-12">
+              <span class="badge badge-blue">${escapeHtml(a.subject)}</span>
+              <span class="badge">${escapeHtml(a.class_name)}</span>
+              <span class="${dl.cls}">${dl.text}</span>
+            </div>
+            <h3>${escapeHtml(a.title)}</h3>
+            <p class="muted" style="margin-top:6px">${escapeHtml(a.description || "-")}</p>
+            <div class="muted" style="font-size:12.5px;margin-top:8px">
+              <strong>Jatuh Tempo:</strong> ${formatDateTime(a.due_date)}
+              • <strong>Pengumpulan:</strong> ${a.submission_count} siswa
+            </div>
+          </div>
+          <div class="btn-group">
+            ${a.gdrive_url ? `<a class="btn btn-sm btn-outline" href="${escapeHtml(a.gdrive_url)}" target="_blank" rel="noopener">Soal / Materi (GDrive)</a>` : ""}
+            ${a.gform_url ? `<a class="btn btn-sm btn-outline" href="${escapeHtml(a.gform_url)}" target="_blank" rel="noopener">Buka Google Form</a>` : ""}
+            ${a.file_path ? `<a class="btn btn-sm btn-outline" href="${escapeHtml(a.file_path)}" target="_blank">Unduh Lampiran</a>` : ""}
+            <button class="btn btn-sm btn-amber" ${dl.closed ? "disabled" : ""} onclick="openSubmissionModal(${a.id})">
+              ${dl.closed ? "Pengumpulan Ditutup" : "Kumpulkan Tugas"}
+            </button>
+            <button class="btn btn-sm btn-outline admin-only ${state.isAdmin ? "" : "hidden"}" onclick='openAssignmentModal(${JSON.stringify(a)})'>Edit</button>
+            <button class="btn btn-sm btn-red admin-only ${state.isAdmin ? "" : "hidden"}" onclick="deleteAssignment(${a.id})">Hapus</button>
+          </div>
+        </div>
+      `;
+    })
+    .join("");
+}
+
+function openAssignmentModal(task = null) {
+  document.getElementById("taskId").value = task ? task.id : "";
+  document.getElementById("assignmentModalTitle").textContent = task ? "Edit Tugas / Soal" : "Buat Tugas / Soal Baru";
+  document.getElementById("taskTitle").value = task ? task.title : "";
+  document.getElementById("taskSubject").value = task ? task.subject : "";
+  document.getElementById("taskClass").value = task ? task.class_name : "";
+  document.getElementById("taskDesc").value = task ? task.description : "";
+  document.getElementById("taskGdrive").value = task ? task.gdrive_url : "";
+  document.getElementById("taskGform").value = task ? task.gform_url : "";
+  document.getElementById("taskDueDate").value = task ? task.due_date.slice(0, 16) : "";
+  document.getElementById("taskAllowLate").checked = task ? Boolean(task.allow_late) : true;
+  document.getElementById("taskFileGroup").classList.toggle("hidden", Boolean(task));
+  openModal("assignmentModal");
+}
+
+async function submitAssignment(e) {
+  e.preventDefault();
+  const id = document.getElementById("taskId").value;
+  try {
+    if (id) {
+      await api(`/api/assignments/${id}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          title: document.getElementById("taskTitle").value,
+          subject: document.getElementById("taskSubject").value,
+          class_name: document.getElementById("taskClass").value,
+          description: document.getElementById("taskDesc").value,
+          gdrive_url: document.getElementById("taskGdrive").value,
+          gform_url: document.getElementById("taskGform").value,
+          due_date: document.getElementById("taskDueDate").value,
+          allow_late: document.getElementById("taskAllowLate").checked,
+        }),
+      });
+      showToast("Tugas berhasil diperbarui.");
+    } else {
+      const fd = new FormData();
+      fd.append("title", document.getElementById("taskTitle").value);
+      fd.append("subject", document.getElementById("taskSubject").value);
+      fd.append("class_name", document.getElementById("taskClass").value);
+      fd.append("description", document.getElementById("taskDesc").value);
+      fd.append("gdrive_url", document.getElementById("taskGdrive").value);
+      fd.append("gform_url", document.getElementById("taskGform").value);
+      fd.append("due_date", document.getElementById("taskDueDate").value);
+      fd.append("allow_late", document.getElementById("taskAllowLate").checked ? "1" : "0");
+      const file = document.getElementById("taskFile").files[0];
+      if (file) fd.append("file", file);
+      await api("/api/assignments", { method: "POST", body: fd });
+      showToast("Tugas baru berhasil diterbitkan.");
+    }
+    closeModal("assignmentModal");
+    loadAssignments();
+    loadDashboard();
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
+async function deleteAssignment(id) {
+  if (!confirm("Yakin ingin menghapus tugas ini beserta seluruh pengumpulannya?")) return;
+  try {
+    await api(`/api/assignments/${id}`, { method: "DELETE" });
+    showToast("Tugas dihapus.");
+    loadAssignments();
+    loadDashboard();
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
+// --- SUBMISSIONS ---
+function openSubmissionModal(assignmentId) {
+  const task = state.assignments.find((a) => a.id === assignmentId);
+  if (!task) return;
+  document.getElementById("submissionForm").reset();
+  document.getElementById("subAssignmentId").value = assignmentId;
+  document.getElementById("subTaskBanner").innerHTML = `
+    <strong>${escapeHtml(task.title)}</strong><br/>
+    <span>Jatuh Tempo: ${formatDateTime(task.due_date)}</span>
+  `;
+  openModal("submissionModal");
+}
+
+async function submitStudentTask(e) {
+  e.preventDefault();
+  const fd = new FormData();
+  fd.append("assignment_id", document.getElementById("subAssignmentId").value);
+  fd.append("student_name", document.getElementById("subStudentName").value);
+  fd.append("student_nis", document.getElementById("subStudentNis").value);
+  fd.append("student_class", document.getElementById("subStudentClass").value);
+  fd.append("gdrive_url", document.getElementById("subGdrive").value);
+  fd.append("gform_confirmed", document.getElementById("subGformConfirmed").checked ? "1" : "0");
+  fd.append("notes", document.getElementById("subNotes").value);
+  const file = document.getElementById("subFile").files[0];
+  if (file) fd.append("file", file);
+
+  try {
+    const res = await api("/api/submissions", { method: "POST", body: fd });
+    showToast(res.is_late ? "Tugas terkirim (Status: Terlambat)." : "Tugas berhasil dikumpulkan tepat waktu!");
+    closeModal("submissionModal");
+    loadAssignments();
+    loadDashboard();
+    if (state.isAdmin) loadSubmissions();
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
+async function loadSubmissions() {
+  const tbody = document.getElementById("submissionsTableBody");
+  const nis = document.getElementById("nisLookupInput").value.trim();
+  const taskId = document.getElementById("adminSubTaskFilter").value;
+
+  if (!state.isAdmin && !nis) {
+    tbody.innerHTML = `<tr><td colspan="7" class="muted">Masukkan NIS Anda di atas lalu klik "Cek Tugas Saya" untuk melihat status pengumpulan dan nilai.</td></tr>`;
+    return;
+  }
+
+  let url = "/api/submissions?";
+  if (state.isAdmin && taskId) url += `assignment_id=${encodeURIComponent(taskId)}&`;
+  if (!state.isAdmin && nis) url += `nis=${encodeURIComponent(nis)}`;
+
+  try {
+    const rows = await api(url);
+    if (!rows.length) {
+      tbody.innerHTML = `<tr><td colspan="7" class="muted">Belum ada data pengumpulan tugas.</td></tr>`;
+      return;
+    }
+    tbody.innerHTML = rows
+      .map((s) => {
+        const links = [];
+        if (s.file_path) links.push(`<a class="btn btn-sm btn-outline" href="${escapeHtml(s.file_path)}" target="_blank">File Tugas</a>`);
+        if (s.gdrive_url) links.push(`<a class="btn btn-sm btn-outline" href="${escapeHtml(s.gdrive_url)}" target="_blank" rel="noopener">Link GDrive</a>`);
+        if (s.gform_confirmed) links.push(`<span class="badge badge-blue">GForm Terisi</span>`);
+
+        return `
+          <tr>
+            <td>
+              <strong>${escapeHtml(s.student_name)}</strong>
+              <div class="muted" style="font-size:12px">NIS: ${escapeHtml(s.student_nis)} • ${escapeHtml(s.student_class)}</div>
+            </td>
+            <td>${escapeHtml(s.assignment_title)}</td>
+            <td><div class="btn-group">${links.join("") || "-"}</div></td>
+            <td>${formatDateTime(s.submitted_at)}</td>
+            <td><span class="badge ${s.is_late ? "badge-red" : "badge-green"}">${s.is_late ? "Terlambat" : "Tepat Waktu"}</span></td>
+            <td>
+              ${s.score !== null ? `<strong>Nilai: ${s.score}</strong>` : `<span class="muted">Belum dinilai</span>`}
+              ${s.feedback ? `<div class="muted" style="font-size:12px">${escapeHtml(s.feedback)}</div>` : ""}
+            </td>
+            <td class="admin-only ${state.isAdmin ? "" : "hidden"}">
+              <button class="btn btn-sm btn-primary" onclick='openGradeModal(${JSON.stringify(s)})'>Beri Nilai</button>
+            </td>
+          </tr>
+        `;
+      })
+      .join("");
+  } catch (err) {
+    tbody.innerHTML = `<tr><td colspan="7" class="muted">${escapeHtml(err.message)}</td></tr>`;
+  }
+}
+
+function openGradeModal(sub) {
+  document.getElementById("gradeSubId").value = sub.id;
+  document.getElementById("gradeStudentInfo").textContent = `${sub.student_name} (${sub.student_class}) — ${sub.assignment_title}`;
+  document.getElementById("gradeScore").value = sub.score !== null ? sub.score : "";
+  document.getElementById("gradeFeedback").value = sub.feedback || "";
+  openModal("gradeModal");
+}
+
+async function submitGrade(e) {
+  e.preventDefault();
+  const id = document.getElementById("gradeSubId").value;
+  try {
+    await api(`/api/submissions/${id}/grade`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        score: Number(document.getElementById("gradeScore").value),
+        feedback: document.getElementById("gradeFeedback").value,
+      }),
+    });
+    showToast("Nilai tugas disimpan.");
+    closeModal("gradeModal");
+    loadSubmissions();
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
+// --- AUTH ---
+async function submitLogin(e) {
+  e.preventDefault();
+  try {
+    const res = await api("/api/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        username: document.getElementById("loginUsername").value,
+        password: document.getElementById("loginPassword").value,
+      }),
+    });
+    state.isAdmin = true;
+    state.admin = res.admin;
+    applyAuthUI();
+    closeModal("loginModal");
+    showToast("Berhasil login sebagai Admin.");
+    loadInventory();
+    loadLoans();
+    loadDocuments();
+    loadAssignments();
+    loadSubmissions();
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
+async function logoutAdmin() {
+  await api("/api/logout", { method: "POST" });
+  state.isAdmin = false;
+  state.admin = null;
+  applyAuthUI();
+  showToast("Anda telah keluar dari mode Admin.");
+  loadInventory();
+  loadLoans();
+  loadDocuments();
+  loadAssignments();
+  loadSubmissions();
+}
+
+// --- INIT ---
+document.addEventListener("DOMContentLoaded", async () => {
+  document.querySelectorAll(".nav-tab").forEach((btn) => {
+    btn.addEventListener("click", () => switchTab(btn.dataset.tab));
+  });
+  document.getElementById("btnLoginModal").addEventListener("click", () => {
+    document.getElementById("loginForm").reset();
+    openModal("loginModal");
+  });
+  document.getElementById("btnLogout").addEventListener("click", logoutAdmin);
+
+  updateClock();
+  setInterval(updateClock, 30000);
+
+  await checkAuth();
+  await loadDashboard();
+});
