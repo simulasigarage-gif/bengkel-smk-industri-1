@@ -15,6 +15,7 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
+import zlib
 from datetime import datetime, timedelta, timezone
 from http import cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -26,6 +27,7 @@ UPLOAD_DIR = BASE_DIR / "uploads"
 DOCS_UPLOAD_DIR = UPLOAD_DIR / "documents"
 TASKS_UPLOAD_DIR = UPLOAD_DIR / "assignments"
 SUBMISSIONS_UPLOAD_DIR = UPLOAD_DIR / "submissions"
+SIDANG_UPLOAD_DIR = UPLOAD_DIR / "sidang"
 STATIC_DIR = BASE_DIR / "static"
 DB_PATH = DATA_DIR / "bengkel.db"
 
@@ -52,6 +54,7 @@ def ensure_dirs() -> None:
         DOCS_UPLOAD_DIR,
         TASKS_UPLOAD_DIR,
         SUBMISSIONS_UPLOAD_DIR,
+        SIDANG_UPLOAD_DIR,
         STATIC_DIR,
     ]:
         d.mkdir(parents=True, exist_ok=True)
@@ -225,6 +228,28 @@ def init_db() -> None:
                 name TEXT NOT NULL,
                 class_name TEXT NOT NULL,
                 created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS sidang_submissions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                student_name TEXT NOT NULL,
+                student_nis TEXT NOT NULL,
+                student_class TEXT NOT NULL,
+                title TEXT NOT NULL,
+                pdf_path TEXT,
+                pdf_name TEXT,
+                extracted_text TEXT NOT NULL DEFAULT '',
+                ai_score INTEGER NOT NULL DEFAULT 0,
+                plagiarism_score INTEGER NOT NULL DEFAULT 0,
+                ai_notes TEXT NOT NULL DEFAULT '',
+                plagiarism_notes TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'approved',
+                appeal_screenshot_path TEXT,
+                appeal_screenshot_name TEXT,
+                appeal_notes TEXT NOT NULL DEFAULT '',
+                admin_decision_notes TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                reviewed_at TEXT
             );
             """
         )
@@ -466,6 +491,8 @@ class BengkelHandler(BaseHTTPRequestHandler):
             return self.handle_list_students(query)
         if path == "/api/students/template":
             return self.handle_download_student_template()
+        if path == "/api/sidang":
+            return self.handle_list_sidang(query)
 
         self.send_json(404, {"error": "Endpoint tidak ditemukan."})
 
@@ -524,6 +551,10 @@ class BengkelHandler(BaseHTTPRequestHandler):
                 if not self.require_admin():
                     return
                 return self.handle_import_students()
+            if path == "/api/sidang/upload":
+                return self.handle_sidang_upload()
+            if path == "/api/sidang/appeal":
+                return self.handle_sidang_appeal()
 
             self.send_json(404, {"error": "Endpoint tidak ditemukan."})
         except ValueError as exc:
@@ -560,6 +591,11 @@ class BengkelHandler(BaseHTTPRequestHandler):
                     return
                 sub_id = int(path.split("/")[-2])
                 return self.handle_grade_submission(sub_id)
+            if path.startswith("/api/sidang/") and path.endswith("/review"):
+                if not self.require_admin():
+                    return
+                sid = int(path.split("/")[-2])
+                return self.handle_review_sidang(sid)
 
             self.send_json(404, {"error": "Endpoint tidak ditemukan."})
         except ValueError as exc:
@@ -616,6 +652,17 @@ class BengkelHandler(BaseHTTPRequestHandler):
                 stu_id = int(path.split("/")[-1])
                 with get_db() as conn:
                     conn.execute("DELETE FROM students WHERE id = ?", (stu_id,))
+                return self.send_json(200, {"ok": True})
+            if path.startswith("/api/sidang/"):
+                sid = int(path.split("/")[-1])
+                with get_db() as conn:
+                    row = conn.execute("SELECT pdf_path, appeal_screenshot_path FROM sidang_submissions WHERE id = ?", (sid,)).fetchone()
+                    if row:
+                        if row["pdf_path"]:
+                            self.remove_upload_file(row["pdf_path"])
+                        if row["appeal_screenshot_path"]:
+                            self.remove_upload_file(row["appeal_screenshot_path"])
+                    conn.execute("DELETE FROM sidang_submissions WHERE id = ?", (sid,))
                 return self.send_json(200, {"ok": True})
 
             self.send_json(404, {"error": "Endpoint tidak ditemukan."})
@@ -1950,6 +1997,277 @@ class BengkelHandler(BaseHTTPRequestHandler):
                 )
             row = conn.execute("SELECT * FROM stock_opnames WHERE id = ?", (cur.lastrowid,)).fetchone()
         self.send_json(201, dict(row))
+
+    # --- SIDANG KOMPREHENSIF (KHUSUS KELAS XII) ---
+    def extract_pdf_text(self, pdf_bytes: bytes) -> str:
+        chunks: list[str] = []
+        # Extract text from uncompressed or FlateDecode PDF streams
+        for m in re.finditer(rb"stream\r?\n(.*?)\r?\nendstream", pdf_bytes, re.DOTALL):
+            stream_data = m.group(1)
+            raw_text = b""
+            try:
+                raw_text = zlib.decompress(stream_data)
+            except Exception:
+                raw_text = stream_data
+            # Extract PDF literal strings (...) inside Tj / TJ operators
+            for lit in re.finditer(rb"\(([^()\\]*(?:\\.[^()\\]*)*)\)", raw_text):
+                s = lit.group(1).replace(rb"\(", b"(").replace(rb"\)", b")").replace(rb"\\", b"\\")
+                decoded = s.decode("latin-1", errors="ignore")
+                if any(ch.isalpha() for ch in decoded):
+                    chunks.append(decoded)
+        text = " ".join(chunks)
+        text = re.sub(r"\s+", " ", text).strip()
+        if len(text) < 30:
+            # Fallback: extract readable ASCII sentences from raw bytes
+            ascii_runs = re.findall(rb"[A-Za-z0-9 ,.;:!?()\-]{12,}", pdf_bytes)
+            filtered = [
+                r.decode("latin-1", errors="ignore")
+                for r in ascii_runs
+                if not any(k in r for k in (b"obj", b"endobj", b"FlateDecode", b"FontDescriptor", b"MediaBox", b"Type/"))
+            ]
+            text = " ".join(filtered)
+            text = re.sub(r"\s+", " ", text).strip()
+        return text
+
+    def analyze_ai_and_plagiarism(self, conn: sqlite3.Connection, text: str) -> tuple[int, int, str, str]:
+        words = re.findall(r"[a-zA-Z0-9]+", text.lower())
+        if len(words) < 10:
+            return 15, 10, "Teks PDF singkat / berbasis gambar (skor estimasi awal rendah).", "Tidak ditemukan kemiripan dengan materi lain."
+
+        # 1. AI Detector heuristic (burstiness, cliché AI transitions, vocabulary uniformity)
+        sentences = [s.strip() for s in re.split(r"[.!?]+", text) if len(s.strip().split()) >= 3]
+        ai_phrases = [
+            "selain itu", "oleh karena itu", "kesimpulannya", "penting untuk dicatat",
+            "dalam era", "secara keseluruhan", "tidak dapat dipungkiri", "berperan penting",
+            "dapat disimpulkan", "merupakan salah satu", "secara signifikan", "dengan demikian",
+            "in conclusion", "furthermore", "moreover", "it is important to note",
+        ]
+        lower_text = text.lower()
+        phrase_hits = sum(lower_text.count(p) for p in ai_phrases)
+        phrase_density = (phrase_hits / max(1, len(words))) * 100.0
+
+        # Sentence length uniformity (low variance = more AI-like)
+        uniformity_score = 0.0
+        if len(sentences) >= 3:
+            lens = [len(s.split()) for s in sentences]
+            avg_len = sum(lens) / len(lens)
+            var = sum((l - avg_len) ** 2 for l in lens) / len(lens)
+            std = var ** 0.5
+            cv = std / max(1.0, avg_len)
+            if cv < 0.25:
+                uniformity_score = 35.0
+            elif cv < 0.45:
+                uniformity_score = 20.0
+            else:
+                uniformity_score = 8.0
+
+        # Repetition of 4-grams inside own text
+        ngrams = [tuple(words[i:i + 4]) for i in range(max(0, len(words) - 3))]
+        unique_ratio = (len(set(ngrams)) / len(ngrams)) if ngrams else 1.0
+        rep_penalty = max(0.0, (1.0 - unique_ratio) * 60.0)
+
+        ai_score = int(min(98, max(5, round(uniformity_score + min(45.0, phrase_density * 18.0) + rep_penalty))))
+        ai_notes = (
+            f"Terdeteksi {phrase_hits} frasa pola AI, keragaman struktur kalimat "
+            f"{'seragam' if uniformity_score >= 30 else 'cukup alami'} (Estimasi AI: {ai_score}%)."
+        )
+
+        # 2. Plagiarism checker against existing sidang_submissions + internal duplication
+        existing_rows = conn.execute(
+            "SELECT id, student_name, extracted_text FROM sidang_submissions WHERE extracted_text != '' AND status IN ('approved', 'approved_appeal')"
+        ).fetchall()
+
+        max_plag = 0
+        matched_student = ""
+        shingles_new = {tuple(words[i:i + 5]) for i in range(max(0, len(words) - 4))}
+        for row in existing_rows:
+            ex_words = re.findall(r"[a-zA-Z0-9]+", (row["extracted_text"] or "").lower())
+            if len(ex_words) < 10:
+                continue
+            shingles_old = {tuple(ex_words[i:i + 5]) for i in range(max(0, len(ex_words) - 4))}
+            if shingles_new and shingles_old:
+                overlap = len(shingles_new & shingles_old) / len(shingles_new)
+                pct = int(round(overlap * 100))
+                if pct > max_plag:
+                    max_plag = pct
+                    matched_student = row["student_name"]
+
+        internal_dup = int(round(max(0.0, (1.0 - unique_ratio) * 80.0)))
+        plagiarism_score = max(max_plag, internal_dup)
+        plagiarism_score = int(min(99, max(2, plagiarism_score)))
+        if max_plag > 15 and matched_student:
+            plag_notes = f"Kemiripan {max_plag}% terdeteksi dengan materi milik {matched_student}."
+        elif internal_dup > 20:
+            plag_notes = f"Terdeteksi pengulangan teks internal sebesar {internal_dup}%."
+        else:
+            plag_notes = f"Tidak ditemukan kemiripan signifikan dengan dokumen lain (Plagiarism: {plagiarism_score}%)."
+
+        return ai_score, plagiarism_score, ai_notes, plag_notes
+
+    def handle_list_sidang(self, query: dict) -> None:
+        is_admin = self.get_current_admin() is not None
+        lookup = (query.get("q", [""])[0] or "").strip().lower()
+        with get_db() as conn:
+            if is_admin:
+                rows = conn.execute(
+                    "SELECT * FROM sidang_submissions ORDER BY id DESC"
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT id, student_name, student_nis, student_class, title, pdf_path, pdf_name, ai_score, plagiarism_score, ai_notes, plagiarism_notes, status, appeal_screenshot_path, appeal_notes, admin_decision_notes, created_at, reviewed_at FROM sidang_submissions ORDER BY id DESC"
+                ).fetchall()
+
+        items = [dict(r) for r in rows]
+        if not is_admin:
+            # Public sees approved list + own records if searched by Nama/NIS
+            visible = []
+            for it in items:
+                is_approved = it["status"] in ("approved", "approved_appeal")
+                matches_lookup = bool(lookup and (lookup in it["student_name"].lower() or lookup == it["student_nis"].lower()))
+                if is_approved or matches_lookup:
+                    if not matches_lookup:
+                        # Hide NIS in general public table
+                        it.pop("student_nis", None)
+                    it.pop("extracted_text", None)
+                    visible.append(it)
+            return self.send_json(200, visible)
+
+        for it in items:
+            it.pop("extracted_text", None)
+        self.send_json(200, items)
+
+    def handle_sidang_upload(self) -> None:
+        fields, files = self.parse_multipart()
+        student_name = (fields.get("student_name") or "").strip()
+        student_nis = (fields.get("student_nis") or "").strip()
+        student_class = (fields.get("student_class") or "").strip()
+        title = (fields.get("title") or "").strip()
+        file_info = files.get("file")
+
+        if student_class not in ("XII TBSM 1", "XII TBSM 2"):
+            raise ValueError("Sidang Komprehensif hanya khusus untuk siswa kelas XII TBSM 1 atau XII TBSM 2.")
+        if not student_name or not student_nis or not title:
+            raise ValueError("Nama siswa, NIS, dan judul materi sidang wajib diisi.")
+        if not file_info or not file_info.get("content"):
+            raise ValueError("Wajib mengunggah file materi dalam format PDF.")
+        if not (file_info.get("filename") or "").lower().endswith(".pdf"):
+            raise ValueError("Materi Sidang Komprehensif wajib berformat PDF (.pdf).")
+
+        extracted_text = self.extract_pdf_text(file_info["content"])
+        with get_db() as conn:
+            ai_score, plag_score, ai_notes, plag_notes = self.analyze_ai_and_plagiarism(conn, extracted_text)
+            if ai_score > 70 or plag_score > 70:
+                return self.send_json(
+                    200,
+                    {
+                        "allowed": False,
+                        "ai_score": ai_score,
+                        "plagiarism_score": plag_score,
+                        "ai_notes": ai_notes,
+                        "plagiarism_notes": plag_notes,
+                        "message": "Upload ditolak! Nilai AI Detector atau Plagiarism di atas 70%. Anda dapat mengajukan Sanggahan dengan mengunggah screenshot JPG hasil pengecekan.",
+                    },
+                )
+
+            pdf_path, pdf_name = save_uploaded_file(file_info, SIDANG_UPLOAD_DIR)
+            cur = conn.execute(
+                """
+                INSERT INTO sidang_submissions (
+                    student_name, student_nis, student_class, title,
+                    pdf_path, pdf_name, extracted_text,
+                    ai_score, plagiarism_score, ai_notes, plagiarism_notes,
+                    status, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'approved', ?)
+                """,
+                (
+                    student_name, student_nis, student_class, title,
+                    pdf_path, pdf_name, extracted_text,
+                    ai_score, plag_score, ai_notes, plag_notes,
+                    now_iso(),
+                ),
+            )
+            row = conn.execute("SELECT * FROM sidang_submissions WHERE id = ?", (cur.lastrowid,)).fetchone()
+        res = dict(row)
+        res.pop("extracted_text", None)
+        self.send_json(201, {"allowed": True, "submission": res})
+
+    def handle_sidang_appeal(self) -> None:
+        fields, files = self.parse_multipart()
+        student_name = (fields.get("student_name") or "").strip()
+        student_nis = (fields.get("student_nis") or "").strip()
+        student_class = (fields.get("student_class") or "").strip()
+        title = (fields.get("title") or "").strip()
+        appeal_notes = (fields.get("appeal_notes") or "").strip()
+        ai_score = int(fields.get("ai_score") or 0)
+        plag_score = int(fields.get("plagiarism_score") or 0)
+
+        pdf_info = files.get("file")
+        img_info = files.get("screenshot")
+
+        if student_class not in ("XII TBSM 1", "XII TBSM 2"):
+            raise ValueError("Sidang Komprehensif khusus untuk kelas XII TBSM 1 atau XII TBSM 2.")
+        if not student_name or not student_nis or not title:
+            raise ValueError("Nama siswa, NIS, dan judul materi wajib diisi.")
+        if not img_info or not img_info.get("content"):
+            raise ValueError("Wajib mengunggah screenshot JPG hasil pengecekan AI Detector / Plagiarism.")
+        img_name = (img_info.get("filename") or "").lower()
+        if not (img_name.endswith(".jpg") or img_name.endswith(".jpeg") or img_name.endswith(".png")):
+            raise ValueError("Screenshot sanggahan harus berupa gambar JPG/JPEG (atau PNG).")
+
+        pdf_path, pdf_name = (None, None)
+        extracted_text = ""
+        if pdf_info and pdf_info.get("content"):
+            pdf_path, pdf_name = save_uploaded_file(pdf_info, SIDANG_UPLOAD_DIR)
+            extracted_text = self.extract_pdf_text(pdf_info["content"])
+        else:
+            raise ValueError("Wajib menyertakan file PDF materi yang disanggah.")
+
+        img_path, img_orig_name = save_uploaded_file(img_info, SIDANG_UPLOAD_DIR)
+        with get_db() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO sidang_submissions (
+                    student_name, student_nis, student_class, title,
+                    pdf_path, pdf_name, extracted_text,
+                    ai_score, plagiarism_score, ai_notes, plagiarism_notes,
+                    status, appeal_screenshot_path, appeal_screenshot_name, appeal_notes, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_review', ?, ?, ?, ?)
+                """,
+                (
+                    student_name, student_nis, student_class, title,
+                    pdf_path, pdf_name, extracted_text,
+                    ai_score, plag_score,
+                    f"Sanggahan diajukan (AI sistem: {ai_score}%)",
+                    f"Sanggahan diajukan (Plagiarism sistem: {plag_score}%)",
+                    img_path, img_orig_name, appeal_notes, now_iso(),
+                ),
+            )
+            row = conn.execute("SELECT * FROM sidang_submissions WHERE id = ?", (cur.lastrowid,)).fetchone()
+        res = dict(row)
+        res.pop("extracted_text", None)
+        self.send_json(201, res)
+
+    def handle_review_sidang(self, sid: int) -> None:
+        data = self.parse_json_body()
+        decision = (data.get("decision") or "").strip().lower()
+        admin_notes = (data.get("admin_notes") or "").strip()
+        if decision not in ("acc", "reject"):
+            raise ValueError("Keputusan harus 'acc' atau 'reject'.")
+        new_status = "approved_appeal" if decision == "acc" else "rejected_appeal"
+        with get_db() as conn:
+            existing = conn.execute("SELECT id FROM sidang_submissions WHERE id = ?", (sid,)).fetchone()
+            if not existing:
+                return self.send_json(404, {"error": "Data sanggahan tidak ditemukan."})
+            conn.execute(
+                "UPDATE sidang_submissions SET status = ?, admin_decision_notes = ?, reviewed_at = ? WHERE id = ?",
+                (new_status, admin_notes, now_iso(), sid),
+            )
+            row = conn.execute("SELECT * FROM sidang_submissions WHERE id = ?", (sid,)).fetchone()
+        res = dict(row)
+        res.pop("extracted_text", None)
+        self.send_json(200, res)
 
 
 if __name__ == "__main__":
