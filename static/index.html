@@ -270,7 +270,7 @@
                 <th>Waktu Kumpul</th>
                 <th>Status Waktu</th>
                 <th>Nilai &amp; Catatan</th>
-                <th class="admin-only hidden">Aksi</th>
+                <th>Aksi</th>
               </tr>
             </thead>
             <tbody id="submissionsTableBody"></tbody>
@@ -727,6 +727,22 @@
           <button type="submit" class="btn btn-primary">Simpan Pengaturan</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- MODAL DETAIL PENILAIAN & DOWNLOAD PDF / JPG -->
+  <div id="detailGradeModal" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-head no-print">
+        <h3>Detail Penilaian Tugas</h3>
+        <button class="close-btn" onclick="closeModal('detailGradeModal')">&times;</button>
+      </div>
+      <div id="gradeReportCard" class="grade-report-card"></div>
+      <div class="modal-actions no-print">
+        <button type="button" class="btn btn-outline" onclick="closeModal('detailGradeModal')">Tutup</button>
+        <button type="button" class="btn btn-amber" onclick="downloadGradeJpg()">Download JPG</button>
+        <button type="button" class="btn btn-primary" onclick="downloadGradePdf()">Download PDF</button>
+      </div>
     </div>
   </div>
 

@@ -897,6 +897,11 @@ async function submitStudentTask(e) {
     loadAssignments();
     loadDashboard();
     if (state.isAdmin) loadSubmissions();
+    if (res.score !== null && res.score !== undefined) {
+      res.assignment_title = task ? task.title : "Tugas Bengkel";
+      res.assignment_subject = task ? task.subject : "";
+      openDetailGradeModal(res);
+    }
   } catch (err) {
     showToast(err.message, true);
   }
@@ -957,8 +962,11 @@ async function loadSubmissions() {
               ${s.score !== null ? `<strong>Nilai: ${s.score}</strong>` : `<span class="muted">Belum dinilai</span>`}
               ${s.feedback ? `<div class="muted" style="font-size:12px">${escapeHtml(s.feedback)}</div>` : ""}
             </td>
-            <td class="admin-only ${state.isAdmin ? "" : "hidden"}">
-              <button class="btn btn-sm btn-primary" onclick='openGradeModal(${JSON.stringify(s)})'>Beri Nilai</button>
+            <td>
+              <div class="btn-group">
+                <button class="btn btn-sm btn-outline" onclick='openDetailGradeModal(${JSON.stringify(s)})'>Detail / Unduh</button>
+                <button class="btn btn-sm btn-primary admin-only ${state.isAdmin ? "" : "hidden"}" onclick='openGradeModal(${JSON.stringify(s)})'>Beri Nilai</button>
+              </div>
             </td>
           </tr>
         `;
@@ -1120,6 +1128,175 @@ async function deleteOpname(id) {
   } catch (err) {
     showToast(err.message, true);
   }
+}
+
+// --- DETAIL PENILAIAN & DOWNLOAD PDF / JPG ---
+let currentGradeDetail = null;
+
+function openDetailGradeModal(sub) {
+  currentGradeDetail = sub;
+  let details = [];
+  try {
+    details = typeof sub.grading_detail_json === "string" ? JSON.parse(sub.grading_detail_json || "[]") : (sub.grading_detail_json || []);
+  } catch {
+    details = [];
+  }
+  currentGradeDetail._parsedDetails = details;
+
+  const scoreText = sub.score !== null && sub.score !== undefined ? `${sub.score}` : "-";
+  const detailsHtml = details.length
+    ? details
+        .map(
+          (d) => `
+        <div class="report-detail-item">
+          <div style="display:flex;justify-content:space-between;gap:8px;margin-bottom:4px">
+            <strong>Soal #${d.no}: ${escapeHtml(d.question || "-")}</strong>
+            <span class="badge ${d.score >= 70 ? "badge-green" : d.score >= 40 ? "badge-amber" : "badge-red"}">Skor: ${d.score}</span>
+          </div>
+          <div><strong>Jawaban Siswa:</strong> ${escapeHtml(d.student_answer || "-")}</div>
+          ${d.correct_answer ? `<div><strong>Kunci Benar:</strong> ${escapeHtml(d.correct_answer)}</div>` : ""}
+          <div class="muted" style="margin-top:3px"><strong>Alasan Penilaian:</strong> ${escapeHtml(d.reason || "-")}</div>
+        </div>
+      `
+        )
+        .join("")
+    : `<div class="report-detail-item"><strong>Catatan / Alasan Penilaian:</strong><br/>${escapeHtml(sub.feedback || (sub.score !== null ? "Dinilai manual oleh Guru/Pemeriksa." : "Menunggu penilaian dari Guru/Pemeriksa."))}</div>`;
+
+  document.getElementById("gradeReportCard").innerHTML = `
+    <div class="report-header">
+      <div>
+        <div style="font-size:12px;font-weight:700;color:var(--navy-700)">SMK INDUSTRI NASIONAL 1 — BENGKEL TBSM</div>
+        <h3 style="margin-top:2px">${escapeHtml(sub.assignment_title || "Laporan Penilaian Tugas")}</h3>
+        <div class="muted" style="font-size:12.5px">
+          ${escapeHtml(sub.student_name)} • NIS: ${escapeHtml(sub.student_nis)} • Kelas: ${escapeHtml(sub.student_class)}
+        </div>
+        <div class="muted" style="font-size:12px">
+          Dikumpulkan: ${formatDateTime(sub.submitted_at)} • Status: ${sub.is_late ? "Terlambat" : "Tepat Waktu"}
+        </div>
+      </div>
+      <div class="report-score-box">
+        <div style="font-size:11px;opacity:0.85">NILAI AKHIR</div>
+        <div class="num">${scoreText}</div>
+      </div>
+    </div>
+    ${sub.feedback ? `<div class="banner-info" style="margin-bottom:10px"><strong>Ringkasan Penilaian:</strong> ${escapeHtml(sub.feedback)}</div>` : ""}
+    <div>
+      <strong style="font-size:13.5px">Rincian Evaluasi Jawaban:</strong>
+      ${detailsHtml}
+    </div>
+  `;
+  openModal("detailGradeModal");
+}
+
+function downloadGradePdf() {
+  window.print();
+}
+
+function wrapCanvasText(ctx, text, x, y, maxWidth, lineHeight) {
+  const words = String(text || "").split(/\s+/);
+  let line = "";
+  let curY = y;
+  for (let i = 0; i < words.length; i++) {
+    const testLine = line ? `${line} ${words[i]}` : words[i];
+    if (ctx.measureText(testLine).width > maxWidth && line) {
+      ctx.fillText(line, x, curY);
+      line = words[i];
+      curY += lineHeight;
+    } else {
+      line = testLine;
+    }
+  }
+  if (line) {
+    ctx.fillText(line, x, curY);
+    curY += lineHeight;
+  }
+  return curY;
+}
+
+function downloadGradeJpg() {
+  if (!currentGradeDetail) return;
+  const sub = currentGradeDetail;
+  const details = sub._parsedDetails || [];
+
+  const canvas = document.createElement("canvas");
+  const width = 900;
+  const estHeight = 380 + Math.max(1, details.length) * 145;
+  canvas.width = width;
+  canvas.height = Math.max(600, estHeight);
+  const ctx = canvas.getContext("2d");
+
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  // Header
+  ctx.fillStyle = "#0b162c";
+  ctx.fillRect(0, 0, width, 110);
+  ctx.fillStyle = "#f59e0b";
+  ctx.fillRect(0, 106, width, 4);
+
+  ctx.fillStyle = "#f59e0b";
+  ctx.font = "bold 14px Segoe UI, sans-serif";
+  ctx.fillText("SMK INDUSTRI NASIONAL 1 — LAPORAN DETAIL PENILAIAN", 30, 34);
+
+  ctx.fillStyle = "#ffffff";
+  ctx.font = "bold 22px Segoe UI, sans-serif";
+  ctx.fillText(String(sub.assignment_title || "Tugas Bengkel").slice(0, 52), 30, 65);
+
+  ctx.fillStyle = "#cbd5e1";
+  ctx.font = "14px Segoe UI, sans-serif";
+  ctx.fillText(`${sub.student_name} | NIS: ${sub.student_nis} | ${sub.student_class} | ${sub.is_late ? "Terlambat" : "Tepat Waktu"}`, 30, 92);
+
+  // Score Box
+  ctx.fillStyle = "#1e3a6d";
+  ctx.fillRect(width - 150, 18, 120, 74);
+  ctx.fillStyle = "#cbd5e1";
+  ctx.font = "bold 11px Segoe UI, sans-serif";
+  ctx.fillText("NILAI AKHIR", width - 125, 38);
+  ctx.fillStyle = "#f59e0b";
+  ctx.font = "bold 32px Segoe UI, sans-serif";
+  const scoreStr = sub.score !== null && sub.score !== undefined ? String(sub.score) : "-";
+  ctx.fillText(scoreStr, width - 108, 76);
+
+  let y = 140;
+  ctx.fillStyle = "#0f172a";
+  ctx.font = "bold 15px Segoe UI, sans-serif";
+  ctx.fillText("Ringkasan Penilaian:", 30, y);
+  y += 22;
+  ctx.fillStyle = "#334155";
+  ctx.font = "14px Segoe UI, sans-serif";
+  y = wrapCanvasText(ctx, sub.feedback || (sub.score !== null ? "Dinilai oleh Guru/Pemeriksa." : "Menunggu penilaian."), 30, y, width - 60, 20);
+  y += 14;
+
+  ctx.fillStyle = "#0f172a";
+  ctx.font = "bold 15px Segoe UI, sans-serif";
+  ctx.fillText("Rincian Evaluasi Jawaban:", 30, y);
+  y += 22;
+
+  if (!details.length) {
+    ctx.fillStyle = "#475569";
+    ctx.font = "14px Segoe UI, sans-serif";
+    y = wrapCanvasText(ctx, "Penilaian dilakukan secara menyeluruh pada tugas yang dikumpulkan.", 30, y, width - 60, 20);
+  } else {
+    details.forEach((d) => {
+      ctx.strokeStyle = "#cbd5e1";
+      ctx.strokeRect(30, y - 16, width - 60, 118);
+      ctx.fillStyle = "#0b162c";
+      ctx.font = "bold 14px Segoe UI, sans-serif";
+      ctx.fillText(`Soal #${d.no} (Skor: ${d.score})`, 44, y + 6);
+      ctx.fillStyle = "#334155";
+      ctx.font = "13px Segoe UI, sans-serif";
+      let iy = wrapCanvasText(ctx, `Pertanyaan: ${d.question || "-"}`, 44, y + 26, width - 88, 18);
+      iy = wrapCanvasText(ctx, `Jawaban: ${d.student_answer || "-"}${d.correct_answer ? ` | Kunci: ${d.correct_answer}` : ""}`, 44, iy, width - 88, 18);
+      wrapCanvasText(ctx, `Alasan: ${d.reason || "-"}`, 44, iy, width - 88, 18);
+      y += 130;
+    });
+  }
+
+  const link = document.createElement("a");
+  const safeName = String(sub.student_name || "Siswa").replace(/[^A-Za-z0-9_-]/g, "_");
+  link.download = `Detail_Nilai_${safeName}_${sub.student_nis || ""}.jpg`;
+  link.href = canvas.toDataURL("image/jpeg", 0.92);
+  link.click();
 }
 
 // --- AI SETTING ---
