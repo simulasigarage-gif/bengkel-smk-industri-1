@@ -1,3 +1,4 @@
+import difflib
 import email.parser
 import hashlib
 import hmac
@@ -7,7 +8,9 @@ import os
 import re
 import secrets
 import sqlite3
+import urllib.error
 import urllib.parse
+import urllib.request
 from datetime import datetime, timedelta, timezone
 from http import cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -205,8 +208,26 @@ def init_db() -> None:
                 updated_by TEXT NOT NULL DEFAULT 'Admin Bengkel',
                 updated_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
             """
         )
+
+        # Safe migrations for existing databases
+        for alter_sql in [
+            "ALTER TABLE assignments ADD COLUMN task_type TEXT NOT NULL DEFAULT 'upload'",
+            "ALTER TABLE assignments ADD COLUMN grading_mode TEXT NOT NULL DEFAULT 'manual'",
+            "ALTER TABLE assignments ADD COLUMN questions_json TEXT NOT NULL DEFAULT '[]'",
+            "ALTER TABLE submissions ADD COLUMN answers_json TEXT NOT NULL DEFAULT '[]'",
+            "ALTER TABLE submissions ADD COLUMN grading_status TEXT NOT NULL DEFAULT 'manual'",
+        ]:
+            try:
+                conn.execute(alter_sql)
+            except sqlite3.OperationalError:
+                pass
 
         existing_admin = conn.execute("SELECT id FROM admins WHERE username = ?", (ADMIN_USERNAME,)).fetchone()
         if not existing_admin:
@@ -403,6 +424,11 @@ class BengkelHandler(BaseHTTPRequestHandler):
             admin = self.get_current_admin()
             return self.send_json(200, {"authenticated": admin is not None, "admin": admin})
 
+        if path == "/api/settings/ai":
+            if not self.require_admin():
+                return
+            return self.handle_get_ai_setting()
+
         if path == "/api/dashboard":
             return self.handle_dashboard()
 
@@ -432,6 +458,10 @@ class BengkelHandler(BaseHTTPRequestHandler):
                 return self.handle_login()
             if path == "/api/logout":
                 return self.handle_logout()
+            if path == "/api/settings/ai":
+                if not self.require_admin():
+                    return
+                return self.handle_save_ai_setting()
             if path == "/api/announcements":
                 if not self.require_admin():
                     return
@@ -662,11 +692,11 @@ class BengkelHandler(BaseHTTPRequestHandler):
 
     def handle_create_inventory(self) -> None:
         data = self.parse_json_body()
-        code = (data.get("code") or "").strip()
+        code = (data.get("code") or "").strip() or f"BRG-{secrets.token_hex(3).upper()}"
         name = (data.get("name") or "").strip()
         category = (data.get("category") or "Alat Tangan").strip()
-        if not code or not name:
-            raise ValueError("Kode barang dan nama barang wajib diisi.")
+        if not name:
+            raise ValueError("Nama barang wajib diisi.")
         qty = int(data.get("quantity") or 0)
         unit = (data.get("unit") or "Unit").strip()
         condition = (data.get("condition") or "Baik").strip()
@@ -809,6 +839,7 @@ class BengkelHandler(BaseHTTPRequestHandler):
         self.send_json(201, dict(row))
 
     def handle_list_assignments(self) -> None:
+        is_admin = self.get_current_admin() is not None
         with get_db() as conn:
             rows = conn.execute(
                 """
@@ -818,7 +849,24 @@ class BengkelHandler(BaseHTTPRequestHandler):
                 ORDER BY a.due_date ASC, a.id DESC
                 """
             ).fetchall()
-        self.send_json(200, [dict(r) for r in rows])
+        result = []
+        for r in rows:
+            item = dict(r)
+            try:
+                qs = json.loads(item.get("questions_json") or "[]")
+            except json.JSONDecodeError:
+                qs = []
+            if not is_admin:
+                # Hide answer keys from students before submission
+                sanitized = []
+                for q in qs:
+                    q_copy = {k: v for k, v in q.items() if k not in ("correct", "answer_key")}
+                    sanitized.append(q_copy)
+                item["questions"] = sanitized
+            else:
+                item["questions"] = qs
+            result.append(item)
+        self.send_json(200, result)
 
     def handle_create_assignment(self) -> None:
         fields, files = self.parse_multipart()
@@ -830,6 +878,21 @@ class BengkelHandler(BaseHTTPRequestHandler):
         gform_url = (fields.get("gform_url") or "").strip()
         due_date = (fields.get("due_date") or "").strip()
         allow_late = 1 if fields.get("allow_late", "1") in ("1", "true", "on", "True") else 0
+        task_type = (fields.get("task_type") or "upload").strip()
+        if task_type not in ("upload", "mcq", "essay"):
+            task_type = "upload"
+        grading_mode = (fields.get("grading_mode") or "manual").strip()
+        if grading_mode not in ("auto", "manual"):
+            grading_mode = "manual"
+        questions_json = fields.get("questions_json") or "[]"
+        try:
+            parsed_q = json.loads(questions_json)
+            if not isinstance(parsed_q, list):
+                parsed_q = []
+        except json.JSONDecodeError:
+            parsed_q = []
+        if task_type in ("mcq", "essay") and not parsed_q:
+            raise ValueError("Tambahkan minimal 1 pertanyaan untuk tugas Pilihan Ganda atau Essay.")
 
         if not title or not subject or not class_name or not due_date:
             raise ValueError("Judul tugas, mata pelajaran, kelas, dan waktu jatuh tempo wajib diisi.")
@@ -837,10 +900,28 @@ class BengkelHandler(BaseHTTPRequestHandler):
         with get_db() as conn:
             cur = conn.execute(
                 """
-                INSERT INTO assignments (title, subject, class_name, description, gdrive_url, gform_url, file_path, file_name, due_date, allow_late, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO assignments (
+                    title, subject, class_name, description, gdrive_url, gform_url,
+                    file_path, file_name, due_date, allow_late, task_type, grading_mode, questions_json, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (title, subject, class_name, description, gdrive_url, gform_url, file_path, file_name, due_date, allow_late, now_iso()),
+                (
+                    title,
+                    subject,
+                    class_name,
+                    description,
+                    gdrive_url,
+                    gform_url,
+                    file_path,
+                    file_name,
+                    due_date,
+                    allow_late,
+                    task_type,
+                    grading_mode,
+                    json.dumps(parsed_q, ensure_ascii=False),
+                    now_iso(),
+                ),
             )
             row = conn.execute("SELECT * FROM assignments WHERE id = ?", (cur.lastrowid,)).fetchone()
         self.send_json(201, dict(row))
@@ -851,10 +932,14 @@ class BengkelHandler(BaseHTTPRequestHandler):
             existing = conn.execute("SELECT * FROM assignments WHERE id = ?", (task_id,)).fetchone()
             if not existing:
                 return self.send_json(404, {"error": "Tugas tidak ditemukan."})
+            questions_val = existing["questions_json"]
+            if "questions" in data and isinstance(data["questions"], list):
+                questions_val = json.dumps(data["questions"], ensure_ascii=False)
             conn.execute(
                 """
                 UPDATE assignments
-                SET title = ?, subject = ?, class_name = ?, description = ?, gdrive_url = ?, gform_url = ?, due_date = ?, allow_late = ?
+                SET title = ?, subject = ?, class_name = ?, description = ?, gdrive_url = ?, gform_url = ?,
+                    due_date = ?, allow_late = ?, task_type = ?, grading_mode = ?, questions_json = ?
                 WHERE id = ?
                 """,
                 (
@@ -866,6 +951,9 @@ class BengkelHandler(BaseHTTPRequestHandler):
                     (data.get("gform_url") if data.get("gform_url") is not None else existing["gform_url"]).strip(),
                     (data.get("due_date") or existing["due_date"]).strip(),
                     1 if data.get("allow_late", existing["allow_late"]) else 0,
+                    (data.get("task_type") or existing["task_type"]).strip(),
+                    (data.get("grading_mode") or existing["grading_mode"]).strip(),
+                    questions_val,
                     task_id,
                 ),
             )
@@ -903,6 +991,117 @@ class BengkelHandler(BaseHTTPRequestHandler):
             rows = conn.execute(sql, params).fetchall()
         self.send_json(200, [dict(r) for r in rows])
 
+    def get_gemini_api_key(self, conn: sqlite3.Connection) -> str:
+        env_key = (os.environ.get("GEMINI_API_KEY") or "").strip()
+        if env_key:
+            return env_key
+        row = conn.execute("SELECT value FROM settings WHERE key = 'gemini_api_key'").fetchone()
+        return (row["value"] if row else "").strip()
+
+    def handle_get_ai_setting(self) -> None:
+        with get_db() as conn:
+            key = self.get_gemini_api_key(conn)
+        masked = f"...{key[-6:]}" if len(key) > 6 else ("Tersimpan" if key else "")
+        self.send_json(200, {"configured": bool(key), "masked": masked})
+
+    def handle_save_ai_setting(self) -> None:
+        data = self.parse_json_body()
+        api_key = (data.get("gemini_api_key") or "").strip()
+        with get_db() as conn:
+            if api_key:
+                conn.execute(
+                    "INSERT INTO settings (key, value) VALUES ('gemini_api_key', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (api_key,),
+                )
+            else:
+                conn.execute("DELETE FROM settings WHERE key = 'gemini_api_key'")
+        self.send_json(200, {"ok": True, "configured": bool(api_key)})
+
+    def grade_essay_with_gemini(self, api_key: str, questions: list, answers: list) -> tuple[int, str] | None:
+        items_text = []
+        for idx, q in enumerate(questions):
+            q_text = q.get("question", "")
+            key_text = q.get("answer_key", "")
+            ans_text = answers[idx] if idx < len(answers) else ""
+            items_text.append(
+                f"Soal {idx + 1}: {q_text}\nKunci/Indikator Benar: {key_text}\nJawaban Siswa: {ans_text}"
+            )
+        prompt = (
+            "Anda adalah guru bengkel TBSM SMK INDUSTRI NASIONAL 1. "
+            "Nilai ketepatan jawaban siswa dibanding soal dan kunci/indikator jawaban benar pada skala 0-100. "
+            "Balas HANYA JSON valid dengan format: {\"score\": <angka 0-100>, \"feedback\": \"<komentar singkat max 2 kalimat dalam Bahasa Indonesia>\"}.\n\n"
+            + "\n\n".join(items_text)
+        )
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={urllib.parse.quote(api_key)}"
+        payload = json.dumps(
+            {
+                "contents": [{"parts": [{"text": prompt}]}],
+                "generationConfig": {"temperature": 0.2, "responseMimeType": "application/json"},
+            }
+        ).encode("utf-8")
+        req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            text = data["candidates"][0]["content"]["parts"][0]["text"]
+            parsed = json.loads(text)
+            score = max(0, min(100, int(round(float(parsed["score"])))))
+            feedback = str(parsed.get("feedback") or "Dinilai otomatis oleh AI Gemini.").strip()
+            return score, f"Koreksi Otomatis AI: {feedback}"
+        except Exception:
+            return None
+
+    def grade_essay_rubric(self, questions: list, answers: list) -> tuple[int, str]:
+        if not questions:
+            return 0, "Tidak ada soal essay."
+        scores = []
+        for idx, q in enumerate(questions):
+            key_text = (q.get("answer_key") or "").lower().strip()
+            ans_text = (answers[idx] if idx < len(answers) else "").lower().strip()
+            if not ans_text:
+                scores.append(0.0)
+                continue
+            if not key_text:
+                # If teacher didn't provide key, give completion credit for non-trivial answer
+                scores.append(80.0 if len(ans_text.split()) >= 5 else 50.0)
+                continue
+            key_words = {w for w in re.findall(r"[a-z0-9]{3,}", key_text)}
+            ans_words = {w for w in re.findall(r"[a-z0-9]{3,}", ans_text)}
+            keyword_ratio = (len(key_words & ans_words) / len(key_words)) if key_words else 0.0
+            seq_ratio = difflib.SequenceMatcher(None, key_text, ans_text).ratio()
+            combined = min(1.0, (0.7 * keyword_ratio) + (0.3 * seq_ratio))
+            scores.append(combined * 100.0)
+        final_score = int(round(sum(scores) / len(scores)))
+        return final_score, "Koreksi Otomatis (Rubrik Kesesuaian Kunci Jawaban)."
+
+    def auto_grade_submission(self, conn: sqlite3.Connection, task: sqlite3.Row, answers: list) -> tuple[int | None, str, str]:
+        if task["grading_mode"] != "auto":
+            return None, "", "pending_manual"
+        try:
+            questions = json.loads(task["questions_json"] or "[]")
+        except json.JSONDecodeError:
+            questions = []
+
+        if task["task_type"] == "mcq" and questions:
+            correct_count = 0
+            for idx, q in enumerate(questions):
+                ans = str(answers[idx] if idx < len(answers) else "").strip().upper()
+                if ans and ans == str(q.get("correct") or "").strip().upper():
+                    correct_count += 1
+            score = int(round((correct_count / len(questions)) * 100))
+            return score, f"Koreksi Otomatis PG: {correct_count} dari {len(questions)} soal benar.", "auto_graded"
+
+        if task["task_type"] == "essay" and questions:
+            api_key = self.get_gemini_api_key(conn)
+            if api_key:
+                ai_res = self.grade_essay_with_gemini(api_key, questions, answers)
+                if ai_res is not None:
+                    return ai_res[0], ai_res[1], "auto_graded"
+            sc, fb = self.grade_essay_rubric(questions, answers)
+            return sc, fb, "auto_graded"
+
+        return None, "", "pending_manual"
+
     def handle_create_submission(self) -> None:
         fields, files = self.parse_multipart()
         assignment_id = int(fields.get("assignment_id") or 0)
@@ -912,6 +1111,13 @@ class BengkelHandler(BaseHTTPRequestHandler):
         gdrive_url = (fields.get("gdrive_url") or "").strip()
         gform_confirmed = 1 if fields.get("gform_confirmed") in ("1", "true", "on", "True") else 0
         notes = (fields.get("notes") or "").strip()
+        answers_raw = fields.get("answers_json") or "[]"
+        try:
+            answers = json.loads(answers_raw)
+            if not isinstance(answers, list):
+                answers = []
+        except json.JSONDecodeError:
+            answers = []
 
         if not assignment_id or not student_name or not student_nis or not student_class:
             raise ValueError("Tugas, Nama Siswa, NIS, dan Kelas wajib diisi.")
@@ -927,26 +1133,32 @@ class BengkelHandler(BaseHTTPRequestHandler):
                 raise ValueError("Batas waktu pengumpulan (jatuh tempo) tugas ini sudah berakhir dan pengumpulan telah ditutup.")
 
             file_path, file_name = save_uploaded_file(files.get("file"), SUBMISSIONS_UPLOAD_DIR)
-            if not file_path and not gdrive_url and not gform_confirmed:
-                raise ValueError("Lampirkan file tugas, link Google Drive, atau centang konfirmasi pengisian Google Form.")
-
-            if file_path and gdrive_url:
-                sub_type = "file+gdrive"
-            elif file_path:
-                sub_type = "file"
-            elif gdrive_url:
-                sub_type = "gdrive"
+            if task["task_type"] in ("mcq", "essay"):
+                if not any(str(a).strip() for a in answers):
+                    raise ValueError("Harap isi jawaban soal terlebih dahulu sebelum mengirim.")
+                sub_type = task["task_type"]
             else:
-                sub_type = "gform"
+                if not file_path and not gdrive_url and not gform_confirmed:
+                    raise ValueError("Lampirkan file tugas, link Google Drive, atau centang konfirmasi pengisian Google Form.")
+                if file_path and gdrive_url:
+                    sub_type = "file+gdrive"
+                elif file_path:
+                    sub_type = "file"
+                elif gdrive_url:
+                    sub_type = "gdrive"
+                else:
+                    sub_type = "gform"
+
+            score, feedback, grading_status = self.auto_grade_submission(conn, task, answers)
 
             cur = conn.execute(
                 """
                 INSERT INTO submissions (
                     assignment_id, student_name, student_nis, student_class,
                     submission_type, file_path, file_name, gdrive_url, gform_confirmed,
-                    notes, submitted_at, is_late
+                    notes, answers_json, submitted_at, is_late, score, feedback, grading_status
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     assignment_id,
@@ -959,8 +1171,12 @@ class BengkelHandler(BaseHTTPRequestHandler):
                     gdrive_url,
                     gform_confirmed,
                     notes,
+                    json.dumps(answers, ensure_ascii=False),
                     current_time,
                     is_late,
+                    score,
+                    feedback,
+                    grading_status,
                 ),
             )
             row = conn.execute("SELECT * FROM submissions WHERE id = ?", (cur.lastrowid,)).fetchone()
