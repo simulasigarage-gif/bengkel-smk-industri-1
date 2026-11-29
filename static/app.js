@@ -291,7 +291,7 @@ async function loadInventory() {
 
   const tbody = document.getElementById("inventoryTableBody");
   if (!rows.length) {
-    tbody.innerHTML = `<tr><td colspan="7" class="muted">Tidak ada data barang inventaris.</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="6" class="muted">Tidak ada data barang inventaris.</td></tr>`;
     return;
   }
   tbody.innerHTML = rows
@@ -304,7 +304,6 @@ async function loadInventory() {
           : "badge-red";
       return `
         <tr>
-          <td><strong>${escapeHtml(item.code)}</strong></td>
           <td>
             <div><strong>${escapeHtml(item.name)}</strong></div>
             ${item.notes ? `<div class="muted" style="font-size:12px">${escapeHtml(item.notes)}</div>` : ""}
@@ -328,7 +327,6 @@ async function loadInventory() {
 function openInventoryModal(item = null) {
   document.getElementById("invId").value = item ? item.id : "";
   document.getElementById("inventoryModalTitle").textContent = item ? "Edit Barang Inventaris" : "Tambah Barang Inventaris";
-  document.getElementById("invCode").value = item ? item.code : "";
   document.getElementById("invName").value = item ? item.name : "";
   document.getElementById("invCategory").value = item ? item.category : "Alat Tangan";
   document.getElementById("invQty").value = item ? item.quantity : 1;
@@ -343,7 +341,6 @@ async function submitInventory(e) {
   e.preventDefault();
   const id = document.getElementById("invId").value;
   const payload = {
-    code: document.getElementById("invCode").value,
     name: document.getElementById("invName").value,
     category: document.getElementById("invCategory").value,
     quantity: Number(document.getElementById("invQty").value),
@@ -403,7 +400,7 @@ async function loadLoans() {
         <tr>
           <td><strong>${escapeHtml(l.borrower_name)}</strong></td>
           <td>${escapeHtml(l.borrower_class)}</td>
-          <td>${escapeHtml(l.item_code)} — ${escapeHtml(l.item_name)}</td>
+          <td>${escapeHtml(l.item_name)}</td>
           <td>${l.quantity} ${escapeHtml(l.item_unit)}</td>
           <td>${formatDateTime(l.loan_date)}</td>
           <td>
@@ -423,7 +420,7 @@ function openLoanModal() {
   const select = document.getElementById("loanInventoryId");
   select.innerHTML = state.inventory
     .filter((i) => i.quantity > 0)
-    .map((i) => `<option value="${i.id}">${escapeHtml(i.code)} - ${escapeHtml(i.name)} (Stok: ${i.quantity})</option>`)
+    .map((i) => `<option value="${i.id}">${escapeHtml(i.name)} (Stok: ${i.quantity})</option>`)
     .join("");
   document.getElementById("loanForm").reset();
   openModal("loanModal");
@@ -555,12 +552,26 @@ async function loadAssignments() {
   grid.innerHTML = rows
     .map((a) => {
       const dl = getDeadlineBadge(a.due_date, a.allow_late);
+      const typeLabel =
+        a.task_type === "mcq"
+          ? `Pilihan Ganda (${(a.questions || []).length} Soal)`
+          : a.task_type === "essay"
+          ? `Essay (${(a.questions || []).length} Soal)`
+          : "Upload / GDrive / GForm";
+      const gradeLabel = a.grading_mode === "auto" ? "Koreksi Otomatis" : "Koreksi Manual";
+      const actionText = dl.closed
+        ? "Pengumpulan Ditutup"
+        : a.task_type === "upload"
+        ? "Kumpulkan Tugas"
+        : "Kerjakan & Kirim";
       return `
         <div class="item-card">
           <div>
             <div class="badges mb-12">
               <span class="badge badge-blue">${escapeHtml(a.subject)}</span>
               <span class="badge">${escapeHtml(a.class_name)}</span>
+              <span class="badge badge-amber">${typeLabel}</span>
+              <span class="badge">${gradeLabel}</span>
               <span class="${dl.cls}">${dl.text}</span>
             </div>
             <h3>${escapeHtml(a.title)}</h3>
@@ -575,10 +586,126 @@ async function loadAssignments() {
             ${a.gform_url ? `<a class="btn btn-sm btn-outline" href="${escapeHtml(a.gform_url)}" target="_blank" rel="noopener">Buka Google Form</a>` : ""}
             ${a.file_path ? `<a class="btn btn-sm btn-outline" href="${escapeHtml(a.file_path)}" target="_blank">Unduh Lampiran</a>` : ""}
             <button class="btn btn-sm btn-amber" ${dl.closed ? "disabled" : ""} onclick="openSubmissionModal(${a.id})">
-              ${dl.closed ? "Pengumpulan Ditutup" : "Kumpulkan Tugas"}
+              ${actionText}
             </button>
             <button class="btn btn-sm btn-outline admin-only ${state.isAdmin ? "" : "hidden"}" onclick='openAssignmentModal(${JSON.stringify(a)})'>Edit</button>
             <button class="btn btn-sm btn-red admin-only ${state.isAdmin ? "" : "hidden"}" onclick="deleteAssignment(${a.id})">Hapus</button>
+          </div>
+        </div>
+      `;
+    })
+    .join("");
+}
+
+let builderQuestions = [];
+
+function onTaskTypeChange() {
+  const type = document.getElementById("taskType").value;
+  const sec = document.getElementById("questionBuilderSection");
+  sec.classList.toggle("hidden", type === "upload");
+  document.getElementById("questionBuilderTitle").textContent =
+    type === "mcq" ? "Daftar Soal Pilihan Ganda" : "Daftar Soal Essay & Kunci Jawaban";
+  if (type !== "upload" && builderQuestions.length === 0) {
+    addQuestionRow();
+  } else {
+    renderQuestionsBuilder();
+  }
+}
+
+function addQuestionRow() {
+  const type = document.getElementById("taskType").value;
+  if (type === "mcq") {
+    builderQuestions.push({ question: "", options: { A: "", B: "", C: "", D: "" }, correct: "A" });
+  } else {
+    builderQuestions.push({ question: "", answer_key: "" });
+  }
+  renderQuestionsBuilder();
+}
+
+function removeQuestionRow(idx) {
+  collectQuestionsFromBuilder();
+  builderQuestions.splice(idx, 1);
+  renderQuestionsBuilder();
+}
+
+function collectQuestionsFromBuilder() {
+  const type = document.getElementById("taskType").value;
+  const rows = document.querySelectorAll("#questionsContainer .q-builder-item");
+  const result = [];
+  rows.forEach((row) => {
+    const q = row.querySelector(".qb-question").value.trim();
+    if (type === "mcq") {
+      result.push({
+        question: q,
+        options: {
+          A: row.querySelector(".qb-opt-a").value.trim(),
+          B: row.querySelector(".qb-opt-b").value.trim(),
+          C: row.querySelector(".qb-opt-c").value.trim(),
+          D: row.querySelector(".qb-opt-d").value.trim(),
+        },
+        correct: row.querySelector(".qb-correct").value,
+      });
+    } else {
+      result.push({
+        question: q,
+        answer_key: row.querySelector(".qb-key").value.trim(),
+      });
+    }
+  });
+  builderQuestions = result;
+  return result;
+}
+
+function renderQuestionsBuilder() {
+  const type = document.getElementById("taskType").value;
+  const container = document.getElementById("questionsContainer");
+  if (type === "upload") {
+    container.innerHTML = "";
+    return;
+  }
+  container.innerHTML = builderQuestions
+    .map((q, idx) => {
+      if (type === "mcq") {
+        const opts = q.options || { A: "", B: "", C: "", D: "" };
+        return `
+          <div class="card q-builder-item" style="padding:12px">
+            <div class="card-header" style="margin-bottom:8px">
+              <strong>Soal #${idx + 1}</strong>
+              <button type="button" class="btn btn-sm btn-red" onclick="removeQuestionRow(${idx})">Hapus</button>
+            </div>
+            <div class="form-group">
+              <textarea class="qb-question" rows="2" placeholder="Tulis pertanyaan pilihan ganda..." required>${escapeHtml(q.question || "")}</textarea>
+            </div>
+            <div class="form-row">
+              <div class="form-group"><input type="text" class="qb-opt-a" placeholder="Pilihan A" value="${escapeHtml(opts.A || "")}" required /></div>
+              <div class="form-group"><input type="text" class="qb-opt-b" placeholder="Pilihan B" value="${escapeHtml(opts.B || "")}" required /></div>
+              <div class="form-group"><input type="text" class="qb-opt-c" placeholder="Pilihan C" value="${escapeHtml(opts.C || "")}" required /></div>
+              <div class="form-group"><input type="text" class="qb-opt-d" placeholder="Pilihan D" value="${escapeHtml(opts.D || "")}" required /></div>
+            </div>
+            <div class="form-group" style="margin-bottom:0">
+              <label>Jawaban yang Benar</label>
+              <select class="qb-correct">
+                <option value="A" ${q.correct === "A" ? "selected" : ""}>A</option>
+                <option value="B" ${q.correct === "B" ? "selected" : ""}>B</option>
+                <option value="C" ${q.correct === "C" ? "selected" : ""}>C</option>
+                <option value="D" ${q.correct === "D" ? "selected" : ""}>D</option>
+              </select>
+            </div>
+          </div>
+        `;
+      }
+      return `
+        <div class="card q-builder-item" style="padding:12px">
+          <div class="card-header" style="margin-bottom:8px">
+            <strong>Soal Essay #${idx + 1}</strong>
+            <button type="button" class="btn btn-sm btn-red" onclick="removeQuestionRow(${idx})">Hapus</button>
+          </div>
+          <div class="form-group">
+            <textarea class="qb-question" rows="2" placeholder="Tulis pertanyaan essay..." required>${escapeHtml(q.question || "")}</textarea>
+          </div>
+          <div class="form-group" style="margin-bottom:0">
+            <label>Kunci / Indikator Jawaban Benar (untuk Koreksi Otomatis AI)</label>
+            <textarea class="qb-key" rows="2" placeholder="Tulis poin jawaban benar yang diharapkan...">${escapeHtml(q.answer_key || "")}</textarea>
           </div>
         </div>
       `;
@@ -597,6 +724,10 @@ function openAssignmentModal(task = null) {
   document.getElementById("taskGform").value = task ? task.gform_url : "";
   document.getElementById("taskDueDate").value = task ? task.due_date.slice(0, 16) : "";
   document.getElementById("taskAllowLate").checked = task ? Boolean(task.allow_late) : true;
+  document.getElementById("taskType").value = task ? (task.task_type || "upload") : "upload";
+  document.getElementById("taskGradingMode").value = task ? (task.grading_mode || "manual") : "auto";
+  builderQuestions = task && Array.isArray(task.questions) ? JSON.parse(JSON.stringify(task.questions)) : [];
+  onTaskTypeChange();
   document.getElementById("taskFileGroup").classList.toggle("hidden", Boolean(task));
   openModal("assignmentModal");
 }
@@ -604,6 +735,9 @@ function openAssignmentModal(task = null) {
 async function submitAssignment(e) {
   e.preventDefault();
   const id = document.getElementById("taskId").value;
+  const taskType = document.getElementById("taskType").value;
+  const gradingMode = document.getElementById("taskGradingMode").value;
+  const questions = taskType === "upload" ? [] : collectQuestionsFromBuilder();
   try {
     if (id) {
       await api(`/api/assignments/${id}`, {
@@ -618,6 +752,9 @@ async function submitAssignment(e) {
           gform_url: document.getElementById("taskGform").value,
           due_date: document.getElementById("taskDueDate").value,
           allow_late: document.getElementById("taskAllowLate").checked,
+          task_type: taskType,
+          grading_mode: gradingMode,
+          questions,
         }),
       });
       showToast("Tugas berhasil diperbarui.");
@@ -631,6 +768,9 @@ async function submitAssignment(e) {
       fd.append("gform_url", document.getElementById("taskGform").value);
       fd.append("due_date", document.getElementById("taskDueDate").value);
       fd.append("allow_late", document.getElementById("taskAllowLate").checked ? "1" : "0");
+      fd.append("task_type", taskType);
+      fd.append("grading_mode", gradingMode);
+      fd.append("questions_json", JSON.stringify(questions));
       const file = document.getElementById("taskFile").files[0];
       if (file) fd.append("file", file);
       await api("/api/assignments", { method: "POST", body: fd });
@@ -664,15 +804,66 @@ function openSubmissionModal(assignmentId) {
   document.getElementById("subAssignmentId").value = assignmentId;
   document.getElementById("subTaskBanner").innerHTML = `
     <strong>${escapeHtml(task.title)}</strong><br/>
-    <span>Jatuh Tempo: ${formatDateTime(task.due_date)}</span>
+    <span>Jatuh Tempo: ${formatDateTime(task.due_date)} • Mode Koreksi: ${task.grading_mode === "auto" ? "Otomatis" : "Manual"}</span>
   `;
+
+  const qCont = document.getElementById("subQuestionsContainer");
+  const uploadBox = document.getElementById("subUploadFields");
+  const qs = task.questions || [];
+
+  if (task.task_type === "mcq" && qs.length) {
+    qCont.classList.remove("hidden");
+    uploadBox.classList.add("hidden");
+    qCont.innerHTML = qs
+      .map((q, idx) => {
+        const opts = q.options || {};
+        return `
+          <div class="card" style="padding:12px">
+            <strong>${idx + 1}. ${escapeHtml(q.question)}</strong>
+            <div style="display:grid;gap:6px;margin-top:8px">
+              ${["A", "B", "C", "D"]
+                .map(
+                  (opt) => `
+                <label class="checkbox-label">
+                  <input type="radio" name="sub_q_${idx}" value="${opt}" required />
+                  <span><strong>${opt}.</strong> ${escapeHtml(opts[opt] || "")}</span>
+                </label>
+              `
+                )
+                .join("")}
+            </div>
+          </div>
+        `;
+      })
+      .join("");
+  } else if (task.task_type === "essay" && qs.length) {
+    qCont.classList.remove("hidden");
+    uploadBox.classList.add("hidden");
+    qCont.innerHTML = qs
+      .map(
+        (q, idx) => `
+      <div class="card" style="padding:12px">
+        <label style="font-weight:700;display:block;margin-bottom:6px">${idx + 1}. ${escapeHtml(q.question)}</label>
+        <textarea class="sub-essay-ans" rows="3" required placeholder="Tulis jawaban Anda di sini..."></textarea>
+      </div>
+    `
+      )
+      .join("");
+  } else {
+    qCont.classList.add("hidden");
+    qCont.innerHTML = "";
+    uploadBox.classList.remove("hidden");
+  }
+
   openModal("submissionModal");
 }
 
 async function submitStudentTask(e) {
   e.preventDefault();
+  const assignmentId = Number(document.getElementById("subAssignmentId").value);
+  const task = state.assignments.find((a) => a.id === assignmentId);
   const fd = new FormData();
-  fd.append("assignment_id", document.getElementById("subAssignmentId").value);
+  fd.append("assignment_id", assignmentId);
   fd.append("student_name", document.getElementById("subStudentName").value);
   fd.append("student_nis", document.getElementById("subStudentNis").value);
   fd.append("student_class", document.getElementById("subStudentClass").value);
@@ -682,9 +873,26 @@ async function submitStudentTask(e) {
   const file = document.getElementById("subFile").files[0];
   if (file) fd.append("file", file);
 
+  const answers = [];
+  if (task && task.task_type === "mcq") {
+    (task.questions || []).forEach((_, idx) => {
+      const checked = document.querySelector(`input[name="sub_q_${idx}"]:checked`);
+      answers.push(checked ? checked.value : "");
+    });
+  } else if (task && task.task_type === "essay") {
+    document.querySelectorAll("#subQuestionsContainer .sub-essay-ans").forEach((el) => {
+      answers.push(el.value.trim());
+    });
+  }
+  fd.append("answers_json", JSON.stringify(answers));
+
   try {
     const res = await api("/api/submissions", { method: "POST", body: fd });
-    showToast(res.is_late ? "Tugas terkirim (Status: Terlambat)." : "Tugas berhasil dikumpulkan tepat waktu!");
+    if (res.score !== null && res.score !== undefined) {
+      showToast(`Tugas terkirim! Nilai otomatis Anda: ${res.score}`);
+    } else {
+      showToast(res.is_late ? "Tugas terkirim (Status: Terlambat)." : "Tugas berhasil dikumpulkan tepat waktu!");
+    }
     closeModal("submissionModal");
     loadAssignments();
     loadDashboard();
@@ -829,7 +1037,7 @@ async function loadStockOpnames() {
         <tr>
           <td>${escapeHtml(r.opname_date)}<div class="muted" style="font-size:11.5px">Bulan: ${escapeHtml(r.opname_month)}</div></td>
           <td><strong>${escapeHtml(r.inspector_name)}</strong></td>
-          <td>${escapeHtml(r.item_code)} — ${escapeHtml(r.item_name)}</td>
+          <td>${escapeHtml(r.item_name)}</td>
           <td>${r.system_qty} ${escapeHtml(r.item_unit)}</td>
           <td><strong>${r.actual_qty} ${escapeHtml(r.item_unit)}</strong></td>
           <td><span class="badge ${diffCls}">${diffText}</span></td>
@@ -860,7 +1068,7 @@ function openOpnameModal() {
 
   const sel = document.getElementById("opInventoryId");
   sel.innerHTML = state.inventory
-    .map((i) => `<option value="${i.id}">${escapeHtml(i.code)} - ${escapeHtml(i.name)} (Stok: ${i.quantity})</option>`)
+    .map((i) => `<option value="${i.id}">${escapeHtml(i.name)} (Stok: ${i.quantity})</option>`)
     .join("");
   onOpnameItemChange();
   openModal("opnameModal");
@@ -909,6 +1117,33 @@ async function deleteOpname(id) {
     await api(`/api/stock-opnames/${id}`, { method: "DELETE" });
     showToast("Catatan stock opname dihapus.");
     loadStockOpnames();
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
+// --- AI SETTING ---
+async function openAiSettingModal() {
+  try {
+    const res = await api("/api/settings/ai");
+    document.getElementById("aiKeyStatus").textContent = res.configured ? `Aktif (${res.masked})` : "Belum diatur (pakai rubrik otomatis)";
+    document.getElementById("aiGeminiKey").value = "";
+    openModal("aiSettingModal");
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
+async function submitAiSetting(e) {
+  e.preventDefault();
+  try {
+    await api("/api/settings/ai", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ gemini_api_key: document.getElementById("aiGeminiKey").value }),
+    });
+    showToast("Pengaturan AI koreksi disimpan.");
+    closeModal("aiSettingModal");
   } catch (err) {
     showToast(err.message, true);
   }

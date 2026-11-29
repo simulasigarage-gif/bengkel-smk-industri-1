@@ -90,7 +90,7 @@
 
       <div id="sub-inv-items" class="subtab-panel active">
         <div class="toolbar">
-          <input type="search" id="invSearch" placeholder="Cari kode, nama barang, atau lokasi..." oninput="loadInventory()" />
+          <input type="search" id="invSearch" placeholder="Cari nama barang atau lokasi..." oninput="loadInventory()" />
           <select id="invCategoryFilter" onchange="loadInventory()">
             <option value="">Semua Kategori</option>
             <option value="Alat Tangan">Alat Tangan</option>
@@ -104,7 +104,6 @@
           <table>
             <thead>
               <tr>
-                <th>Kode</th>
                 <th>Nama Barang</th>
                 <th>Kategori</th>
                 <th>Stok</th>
@@ -226,7 +225,10 @@
           <h2>Pemberian Soal &amp; Pengumpulan Tugas</h2>
           <p class="muted">Terintegrasi dengan Google Drive, Google Form, upload file langsung, serta batas waktu jatuh tempo.</p>
         </div>
-        <button class="btn btn-amber admin-only hidden" onclick="openAssignmentModal()">+ Buat Tugas / Soal</button>
+        <div class="btn-group">
+          <button class="btn btn-outline admin-only hidden" onclick="openAiSettingModal()">Pengaturan AI Koreksi</button>
+          <button class="btn btn-amber admin-only hidden" onclick="openAssignmentModal()">+ Buat Tugas / Soal</button>
+        </div>
       </div>
 
       <div class="subtabs">
@@ -314,8 +316,8 @@
         <input type="hidden" id="invId" />
         <div class="form-row">
           <div class="form-group">
-            <label>Kode Barang *</label>
-            <input type="text" id="invCode" required placeholder="Contoh: BRG-005" />
+            <label>Nama Barang *</label>
+            <input type="text" id="invName" required placeholder="Contoh: Kunci Torsi 1/2 Inch" />
           </div>
           <div class="form-group">
             <label>Kategori *</label>
@@ -327,10 +329,6 @@
               <option value="Bahan Praktik">Bahan Praktik</option>
             </select>
           </div>
-        </div>
-        <div class="form-group">
-          <label>Nama Barang *</label>
-          <input type="text" id="invName" required placeholder="Contoh: Kunci Torsi 1/2 Inch" />
         </div>
         <div class="form-row">
           <div class="form-group">
@@ -466,8 +464,41 @@
           </div>
           <div class="form-group">
             <label>Target Kelas *</label>
-            <input type="text" id="taskClass" required placeholder="Contoh: XI TKR 1 &amp; 2" />
+            <input type="text" id="taskClass" list="tbsmClassList" required placeholder="Contoh: XI TBSM 1" />
+            <datalist id="tbsmClassList">
+              <option value="Semua Kelas TBSM"></option>
+              <option value="X TBSM 1"></option>
+              <option value="X TBSM 2"></option>
+              <option value="XI TBSM 1"></option>
+              <option value="XI TBSM 2"></option>
+              <option value="XII TBSM 1"></option>
+              <option value="XII TBSM 2"></option>
+            </datalist>
           </div>
+        </div>
+        <div class="form-row">
+          <div class="form-group">
+            <label>Bentuk Soal / Tugas *</label>
+            <select id="taskType" onchange="onTaskTypeChange()">
+              <option value="upload">Upload File / Link GDrive / GForm</option>
+              <option value="mcq">Pilihan Ganda (Langsung di Web)</option>
+              <option value="essay">Essay (Langsung di Web)</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label>Mode Koreksi Nilai *</label>
+            <select id="taskGradingMode">
+              <option value="auto">Otomatis (Nilai Langsung Keluar / AI)</option>
+              <option value="manual">Manual (Dinilai Sendiri oleh Pemeriksa)</option>
+            </select>
+          </div>
+        </div>
+        <div id="questionBuilderSection" class="hidden" style="background:#f8fafc;border:1px solid var(--border);border-radius:10px;padding:12px;margin-bottom:12px">
+          <div class="card-header" style="margin-bottom:8px">
+            <strong id="questionBuilderTitle">Daftar Soal</strong>
+            <button type="button" class="btn btn-sm btn-amber" onclick="addQuestionRow()">+ Tambah Soal</button>
+          </div>
+          <div id="questionsContainer" style="display:grid;gap:10px"></div>
         </div>
         <div class="form-group">
           <label>Instruksi / Deskripsi Tugas</label>
@@ -539,19 +570,22 @@
             </select>
           </div>
         </div>
-        <div class="form-group">
-          <label>Upload File Hasil Tugas (PDF, Word, Foto, ZIP)</label>
-          <input type="file" id="subFile" />
-        </div>
-        <div class="form-group">
-          <label>Atau Link Google Drive Hasil Tugas</label>
-          <input type="url" id="subGdrive" placeholder="https://drive.google.com/..." />
-        </div>
-        <div class="form-group">
-          <label class="checkbox-label">
-            <input type="checkbox" id="subGformConfirmed" />
-            Saya sudah mengisi &amp; mengirim jawaban melalui Google Form pada tugas ini
-          </label>
+        <div id="subQuestionsContainer" class="hidden" style="display:grid;gap:12px;margin-bottom:14px"></div>
+        <div id="subUploadFields">
+          <div class="form-group">
+            <label>Upload File Hasil Tugas (PDF, Word, Foto, ZIP)</label>
+            <input type="file" id="subFile" />
+          </div>
+          <div class="form-group">
+            <label>Atau Link Google Drive Hasil Tugas</label>
+            <input type="url" id="subGdrive" placeholder="https://drive.google.com/..." />
+          </div>
+          <div class="form-group">
+            <label class="checkbox-label">
+              <input type="checkbox" id="subGformConfirmed" />
+              Saya sudah mengisi &amp; mengirim jawaban melalui Google Form pada tugas ini
+            </label>
+          </div>
         </div>
         <div class="form-group">
           <label>Catatan untuk Guru (Opsional)</label>
@@ -624,63 +658,73 @@
     </div>
   </div>
 
-  <!-- MODAL STOCK OPNAME -->
+  <!-- MODAL STOCK OPNAME SIMPEL -->
   <div id="opnameModal" class="modal hidden">
-    <div class="modal-card">
+    <div class="modal-card modal-sm">
       <div class="modal-head">
-        <h3>Catat Stock Opname Inventaris</h3>
+        <h3>Stock Opname Barang</h3>
         <button class="close-btn" onclick="closeModal('opnameModal')">&times;</button>
       </div>
       <form id="opnameForm" onsubmit="submitOpname(event)">
-        <div class="form-row">
-          <div class="form-group">
-            <label>Bulan Rekap *</label>
-            <input type="month" id="opMonth" required />
-          </div>
-          <div class="form-group">
-            <label>Tanggal Pengecekan *</label>
-            <input type="date" id="opDate" required />
-          </div>
-        </div>
         <div class="form-group">
-          <label>Nama Petugas Stock Opname *</label>
-          <input type="text" id="opInspector" required placeholder="Contoh: Pak Budi / Kepala Bengkel" />
-        </div>
-        <div class="form-group">
-          <label>Pilih Barang Inventaris *</label>
+          <label>Pilih Barang *</label>
           <select id="opInventoryId" required onchange="onOpnameItemChange()"></select>
         </div>
         <div class="form-row">
           <div class="form-group">
-            <label>Stok di Sistem</label>
-            <input type="number" id="opSystemQty" readonly style="background:#f1f5f9" />
-          </div>
-          <div class="form-group">
-            <label>Stok Fisik Aktual *</label>
+            <label>Kuantiti Barang *</label>
             <input type="number" id="opActualQty" min="0" required />
           </div>
           <div class="form-group">
-            <label>Kondisi Aktual</label>
+            <label>Status Kondisi *</label>
             <select id="opCondition">
-              <option value="Baik">Baik</option>
-              <option value="Perlu Perbaikan">Perlu Perbaikan</option>
+              <option value="Baik">Baik (Tidak Rusak)</option>
               <option value="Rusak">Rusak</option>
+              <option value="Perlu Perbaikan">Perlu Perbaikan</option>
             </select>
           </div>
         </div>
         <div class="form-group">
-          <label>Catatan Pemeriksaan</label>
-          <textarea id="opNotes" rows="2" placeholder="Misal: 1 unit hilang / rusak ringan..."></textarea>
+          <label>Keterangan (Opsional)</label>
+          <input type="text" id="opNotes" placeholder="Misal: 1 buah gagang patah..." />
         </div>
-        <div class="form-group">
-          <label class="checkbox-label">
-            <input type="checkbox" id="opSyncInventory" checked />
-            Sinkronkan stok &amp; kondisi barang di daftar inventaris dengan hasil fisik ini
-          </label>
+        <div class="form-row">
+          <div class="form-group">
+            <label>Petugas Pemeriksa</label>
+            <input type="text" id="opInspector" required />
+          </div>
+          <div class="form-group">
+            <label>Bulan Rekap</label>
+            <input type="month" id="opMonth" required />
+          </div>
         </div>
+        <input type="hidden" id="opDate" />
+        <input type="hidden" id="opSystemQty" />
+        <input type="checkbox" id="opSyncInventory" checked class="hidden" />
         <div class="modal-actions">
           <button type="button" class="btn btn-outline" onclick="closeModal('opnameModal')">Batal</button>
           <button type="submit" class="btn btn-primary">Simpan Stock Opname</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL PENGATURAN AI KOREKSI -->
+  <div id="aiSettingModal" class="modal hidden">
+    <div class="modal-card modal-sm">
+      <div class="modal-head">
+        <h3>Pengaturan AI Koreksi Essay</h3>
+        <button class="close-btn" onclick="closeModal('aiSettingModal')">&times;</button>
+      </div>
+      <form onsubmit="submitAiSetting(event)">
+        <p class="muted mb-12">Masukkan Gemini API Key (opsional) agar soal Essay dengan mode koreksi otomatis dinilai menggunakan AI Gemini. Jika dikosongkan, sistem tetap otomatis menilai berdasarkan kesesuaian kunci jawaban.</p>
+        <div class="form-group">
+          <label>Status Saat Ini: <strong id="aiKeyStatus">Belum diatur</strong></label>
+          <input type="password" id="aiGeminiKey" placeholder="Tempel Gemini API Key (AIza...)" />
+        </div>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-outline" onclick="closeModal('aiSettingModal')">Tutup</button>
+          <button type="submit" class="btn btn-primary">Simpan Pengaturan</button>
         </div>
       </form>
     </div>
