@@ -1,0 +1,929 @@
+import email.parser
+import hashlib
+import hmac
+import json
+import mimetypes
+import os
+import re
+import secrets
+import sqlite3
+import urllib.parse
+from datetime import datetime, timedelta, timezone
+from http import cookies
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+BASE_DIR = Path(__file__).resolve().parent
+DATA_DIR = BASE_DIR / "data"
+UPLOAD_DIR = BASE_DIR / "uploads"
+DOCS_UPLOAD_DIR = UPLOAD_DIR / "documents"
+TASKS_UPLOAD_DIR = UPLOAD_DIR / "assignments"
+SUBMISSIONS_UPLOAD_DIR = UPLOAD_DIR / "submissions"
+STATIC_DIR = BASE_DIR / "static"
+DB_PATH = DATA_DIR / "bengkel.db"
+
+WIB = timezone(timedelta(hours=7))
+
+ADMIN_USERNAME = os.environ.get("ADMIN_USERNAME", "admin")
+ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "smkindustri1")
+PORT = int(os.environ.get("PORT", "8000"))
+HOST = os.environ.get("HOST", "0.0.0.0")
+
+
+def now_wib() -> datetime:
+    return datetime.now(WIB)
+
+
+def now_iso() -> str:
+    return now_wib().strftime("%Y-%m-%dT%H:%M")
+
+
+def ensure_dirs() -> None:
+    for d in [
+        DATA_DIR,
+        UPLOAD_DIR,
+        DOCS_UPLOAD_DIR,
+        TASKS_UPLOAD_DIR,
+        SUBMISSIONS_UPLOAD_DIR,
+        STATIC_DIR,
+    ]:
+        d.mkdir(parents=True, exist_ok=True)
+
+
+def get_db() -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    return conn
+
+
+def hash_password(password: str, salt: str | None = None) -> str:
+    if salt is None:
+        salt = secrets.token_hex(16)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 120_000)
+    return f"{salt}${dk.hex()}"
+
+
+def verify_password(password: str, stored: str) -> bool:
+    try:
+        salt, hex_hash = stored.split("$", 1)
+    except ValueError:
+        return False
+    expected = hash_password(password, salt).split("$", 1)[1]
+    return hmac.compare_digest(expected, hex_hash)
+
+
+def sanitize_filename(filename: str) -> str:
+    name = os.path.basename(filename or "file")
+    name = re.sub(r"[^A-Za-z0-9._-]", "_", name)
+    return name[:120] or "file"
+
+
+def save_uploaded_file(file_info: dict | None, target_dir: Path) -> tuple[str | None, str | None]:
+    if not file_info or not file_info.get("content"):
+        return None, None
+    original_name = sanitize_filename(file_info.get("filename", "lampiran"))
+    unique_name = f"{now_wib().strftime('%Y%m%d%H%M%S')}_{secrets.token_hex(4)}_{original_name}"
+    dest = target_dir / unique_name
+    dest.write_bytes(file_info["content"])
+    rel_path = f"/uploads/{target_dir.name}/{unique_name}"
+    return rel_path, original_name
+
+
+def init_db() -> None:
+    ensure_dirs()
+    with get_db() as conn:
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS admins (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT UNIQUE NOT NULL,
+                password_hash TEXT NOT NULL,
+                full_name TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS sessions (
+                token TEXT PRIMARY KEY,
+                admin_id INTEGER NOT NULL,
+                expires_at TEXT NOT NULL,
+                FOREIGN KEY (admin_id) REFERENCES admins(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS inventory (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                code TEXT UNIQUE NOT NULL,
+                name TEXT NOT NULL,
+                category TEXT NOT NULL,
+                quantity INTEGER NOT NULL DEFAULT 0,
+                unit TEXT NOT NULL DEFAULT 'Unit',
+                condition TEXT NOT NULL DEFAULT 'Baik',
+                location TEXT NOT NULL DEFAULT '',
+                notes TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS loans (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                inventory_id INTEGER NOT NULL,
+                borrower_name TEXT NOT NULL,
+                borrower_class TEXT NOT NULL,
+                quantity INTEGER NOT NULL DEFAULT 1,
+                loan_date TEXT NOT NULL,
+                return_date TEXT,
+                status TEXT NOT NULL DEFAULT 'Dipinjam',
+                notes TEXT NOT NULL DEFAULT '',
+                FOREIGN KEY (inventory_id) REFERENCES inventory(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS documents (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT NOT NULL,
+                category TEXT NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                file_path TEXT,
+                file_name TEXT,
+                gdrive_url TEXT NOT NULL DEFAULT '',
+                uploaded_by TEXT NOT NULL DEFAULT 'Admin Bengkel',
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS assignments (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT NOT NULL,
+                subject TEXT NOT NULL,
+                class_name TEXT NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                gdrive_url TEXT NOT NULL DEFAULT '',
+                gform_url TEXT NOT NULL DEFAULT '',
+                file_path TEXT,
+                file_name TEXT,
+                due_date TEXT NOT NULL,
+                allow_late INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS submissions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                assignment_id INTEGER NOT NULL,
+                student_name TEXT NOT NULL,
+                student_nis TEXT NOT NULL,
+                student_class TEXT NOT NULL,
+                submission_type TEXT NOT NULL DEFAULT 'file',
+                file_path TEXT,
+                file_name TEXT,
+                gdrive_url TEXT NOT NULL DEFAULT '',
+                gform_confirmed INTEGER NOT NULL DEFAULT 0,
+                notes TEXT NOT NULL DEFAULT '',
+                submitted_at TEXT NOT NULL,
+                is_late INTEGER NOT NULL DEFAULT 0,
+                score INTEGER,
+                feedback TEXT NOT NULL DEFAULT '',
+                FOREIGN KEY (assignment_id) REFERENCES assignments(id) ON DELETE CASCADE
+            );
+            """
+        )
+
+        existing_admin = conn.execute("SELECT id FROM admins WHERE username = ?", (ADMIN_USERNAME,)).fetchone()
+        if not existing_admin:
+            conn.execute(
+                "INSERT INTO admins (username, password_hash, full_name, created_at) VALUES (?, ?, ?, ?)",
+                (ADMIN_USERNAME, hash_password(ADMIN_PASSWORD), "Kepala Bengkel / Admin", now_iso()),
+            )
+
+        # Seed sample data only if inventory, documents, and assignments are all empty
+        inv_count = conn.execute("SELECT COUNT(*) FROM inventory").fetchone()[0]
+        doc_count = conn.execute("SELECT COUNT(*) FROM documents").fetchone()[0]
+        task_count = conn.execute("SELECT COUNT(*) FROM assignments").fetchone()[0]
+
+        if inv_count == 0 and doc_count == 0 and task_count == 0:
+            ts = now_iso()
+            conn.executemany(
+                """
+                INSERT INTO inventory (code, name, category, quantity, unit, condition, location, notes, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    ("BRG-001", "Kunci Pas Ring Set (8-24mm)", "Alat Tangan", 12, "Set", "Baik", "Lemari Alat A1", "Digunakan untuk praktik servis berkala", ts),
+                    ("BRG-002", "Multimeter Digital Fluke", "Alat Ukur", 8, "Unit", "Baik", "Rak Elektronik B2", "Cek baterai sebelum dipakai", ts),
+                    ("BRG-003", "Mesin Las Listrik SMAW 160A", "Mesin Bengkel", 4, "Unit", "Baik", "Area Pengelasan", "Wajib pakai helm las & sarung tangan", ts),
+                    ("BRG-004", "Kompresor Angin 2 HP", "Peralatan Utama", 2, "Unit", "Perlu Perbaikan", "Sudut Bengkel Timur", "Selang utama perlu diganti", ts),
+                ],
+            )
+            conn.executemany(
+                """
+                INSERT INTO documents (title, category, description, gdrive_url, uploaded_by, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    ("SOP Keselamatan & Kesehatan Kerja (K3) Bengkel", "SOP Bengkel", "Panduan wajib K3 sebelum memulai praktik di bengkel SMK Industri Nasional 1.", "https://drive.google.com", "Admin Bengkel", ts),
+                    ("Jadwal Penggunaan Bengkel Semester Genap", "Jadwal Praktik", "Pembagian jadwal praktik kelas X, XI, dan XII.", "https://drive.google.com", "Admin Bengkel", ts),
+                    ("Format Berita Acara Kerusakan Alat", "Administrasi", "Formulir pelaporan apabila terdapat alat bengkel yang rusak saat praktik.", "https://drive.google.com", "Admin Bengkel", ts),
+                ],
+            )
+            due_soon = (now_wib() + timedelta(days=3)).strftime("%Y-%m-%dT16:00")
+            due_next_week = (now_wib() + timedelta(days=7)).strftime("%Y-%m-%dT23:59")
+            conn.executemany(
+                """
+                INSERT INTO assignments (title, subject, class_name, description, gdrive_url, gform_url, due_date, allow_late, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        "Job Sheet 01: Pemeriksaan & Pengukuran Sistem Kelistrikan",
+                        "Pemeliharaan Kelistrikan",
+                        "XI TKR / XI TSM",
+                        "Unduh Job Sheet di Google Drive, kerjakan lembar kerja, lalu isi kuis evaluasi di Google Form sebelum jatuh tempo.",
+                        "https://drive.google.com",
+                        "https://docs.google.com/forms",
+                        due_soon,
+                        1,
+                        ts,
+                    ),
+                    (
+                        "Laporan Praktik Perawatan Berkala & K3 Bengkel",
+                        "Dasar Kejuruan Industri",
+                        "X Teknik Industri",
+                        "Kumpulkan laporan praktik dalam format PDF atau tempel link Google Drive hasil laporan Anda.",
+                        "https://drive.google.com",
+                        "",
+                        due_next_week,
+                        0,
+                        ts,
+                    ),
+                ],
+            )
+
+
+class BengkelHandler(BaseHTTPRequestHandler):
+    server_version = "SMKIndustriNasional1/1.0"
+
+    def log_message(self, format: str, *args) -> None:
+        # Keep console output clean and readable
+        print(f"[{now_wib().strftime('%H:%M:%S')}] {self.address_string()} - {format % args}")
+
+    def send_json(self, status: int, data: dict | list, extra_headers: list[tuple[str, str]] | None = None) -> None:
+        payload = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("Cache-Control", "no-store")
+        if extra_headers:
+            for k, v in extra_headers:
+                self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def read_body(self) -> bytes:
+        length = int(self.headers.get("Content-Length", "0") or "0")
+        if length > 25 * 1024 * 1024:
+            raise ValueError("Ukuran file/request melebihi batas maksimal 25 MB.")
+        return self.rfile.read(length) if length > 0 else b""
+
+    def parse_json_body(self) -> dict:
+        raw = self.read_body()
+        if not raw:
+            return {}
+        return json.loads(raw.decode("utf-8"))
+
+    def parse_multipart(self) -> tuple[dict[str, str], dict[str, dict]]:
+        content_type = self.headers.get("Content-Type", "")
+        raw = self.read_body()
+        if "multipart/form-data" not in content_type:
+            if "application/json" in content_type:
+                data = json.loads(raw.decode("utf-8")) if raw else {}
+                return {k: str(v) if v is not None else "" for k, v in data.items()}, {}
+            return {}, {}
+
+        header_bytes = f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n".encode("utf-8")
+        msg = email.parser.BytesParser().parsebytes(header_bytes + raw)
+        fields: dict[str, str] = {}
+        files: dict[str, dict] = {}
+        for part in msg.get_payload():
+            name = part.get_param("name", header="content-disposition")
+            if not name:
+                continue
+            filename = part.get_filename()
+            payload = part.get_payload(decode=True) or b""
+            if filename:
+                files[name] = {"filename": filename, "content": payload}
+            else:
+                fields[name] = payload.decode("utf-8", errors="replace")
+        return fields, files
+
+    def get_session_token(self) -> str | None:
+        raw_cookie = self.headers.get("Cookie", "")
+        if not raw_cookie:
+            return None
+        c = cookies.SimpleCookie()
+        c.load(raw_cookie)
+        morsel = c.get("bengkel_session")
+        return morsel.value if morsel else None
+
+    def get_current_admin(self) -> dict | None:
+        token = self.get_session_token()
+        if not token:
+            return None
+        with get_db() as conn:
+            row = conn.execute(
+                """
+                SELECT a.id, a.username, a.full_name, s.expires_at
+                FROM sessions s
+                JOIN admins a ON a.id = s.admin_id
+                WHERE s.token = ?
+                """,
+                (token,),
+            ).fetchone()
+            if not row:
+                return None
+            if row["expires_at"] < now_iso():
+                conn.execute("DELETE FROM sessions WHERE token = ?", (token,))
+                return None
+            return {"id": row["id"], "username": row["username"], "full_name": row["full_name"]}
+
+    def require_admin(self) -> dict | None:
+        admin = self.get_current_admin()
+        if not admin:
+            self.send_json(401, {"error": "Akses ditolak. Silakan login sebagai Admin terlebih dahulu."})
+            return None
+        return admin
+
+    def do_GET(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        query = urllib.parse.parse_qs(parsed.query)
+
+        if path == "/" or path == "/index.html":
+            return self.serve_file(STATIC_DIR / "index.html")
+        if path.startswith("/static/"):
+            rel = path[len("/static/"):]
+            return self.serve_safe_path(STATIC_DIR, rel)
+        if path.startswith("/uploads/"):
+            rel = path[len("/uploads/"):]
+            return self.serve_safe_path(UPLOAD_DIR, rel)
+
+        if path == "/api/me":
+            admin = self.get_current_admin()
+            return self.send_json(200, {"authenticated": admin is not None, "admin": admin})
+
+        if path == "/api/dashboard":
+            return self.handle_dashboard()
+
+        if path == "/api/inventory":
+            return self.handle_list_inventory(query)
+        if path == "/api/loans":
+            return self.handle_list_loans()
+        if path == "/api/documents":
+            return self.handle_list_documents(query)
+        if path == "/api/assignments":
+            return self.handle_list_assignments()
+        if path == "/api/submissions":
+            return self.handle_list_submissions(query)
+
+        self.send_json(404, {"error": "Endpoint tidak ditemukan."})
+
+    def do_POST(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+
+        try:
+            if path == "/api/login":
+                return self.handle_login()
+            if path == "/api/logout":
+                return self.handle_logout()
+            if path == "/api/inventory":
+                if not self.require_admin():
+                    return
+                return self.handle_create_inventory()
+            if path == "/api/loans":
+                if not self.require_admin():
+                    return
+                return self.handle_create_loan()
+            if path == "/api/documents":
+                if not self.require_admin():
+                    return
+                return self.handle_create_document()
+            if path == "/api/assignments":
+                if not self.require_admin():
+                    return
+                return self.handle_create_assignment()
+            if path == "/api/submissions":
+                return self.handle_create_submission()
+
+            self.send_json(404, {"error": "Endpoint tidak ditemukan."})
+        except ValueError as exc:
+            self.send_json(400, {"error": str(exc)})
+        except Exception as exc:
+            self.send_json(500, {"error": f"Terjadi kesalahan server: {exc}"})
+
+    def do_PUT(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        try:
+            if path.startswith("/api/inventory/"):
+                if not self.require_admin():
+                    return
+                item_id = int(path.split("/")[-1])
+                return self.handle_update_inventory(item_id)
+            if path.startswith("/api/loans/") and path.endswith("/return"):
+                if not self.require_admin():
+                    return
+                loan_id = int(path.split("/")[-2])
+                return self.handle_return_loan(loan_id)
+            if path.startswith("/api/assignments/"):
+                if not self.require_admin():
+                    return
+                task_id = int(path.split("/")[-1])
+                return self.handle_update_assignment(task_id)
+            if path.startswith("/api/submissions/") and path.endswith("/grade"):
+                if not self.require_admin():
+                    return
+                sub_id = int(path.split("/")[-2])
+                return self.handle_grade_submission(sub_id)
+
+            self.send_json(404, {"error": "Endpoint tidak ditemukan."})
+        except ValueError as exc:
+            self.send_json(400, {"error": str(exc)})
+        except Exception as exc:
+            self.send_json(500, {"error": f"Terjadi kesalahan server: {exc}"})
+
+    def do_DELETE(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        if not self.require_admin():
+            return
+        try:
+            if path.startswith("/api/inventory/"):
+                item_id = int(path.split("/")[-1])
+                with get_db() as conn:
+                    conn.execute("DELETE FROM inventory WHERE id = ?", (item_id,))
+                return self.send_json(200, {"ok": True})
+            if path.startswith("/api/documents/"):
+                doc_id = int(path.split("/")[-1])
+                with get_db() as conn:
+                    row = conn.execute("SELECT file_path FROM documents WHERE id = ?", (doc_id,)).fetchone()
+                    if row and row["file_path"]:
+                        self.remove_upload_file(row["file_path"])
+                    conn.execute("DELETE FROM documents WHERE id = ?", (doc_id,))
+                return self.send_json(200, {"ok": True})
+            if path.startswith("/api/assignments/"):
+                task_id = int(path.split("/")[-1])
+                with get_db() as conn:
+                    row = conn.execute("SELECT file_path FROM assignments WHERE id = ?", (task_id,)).fetchone()
+                    if row and row["file_path"]:
+                        self.remove_upload_file(row["file_path"])
+                    conn.execute("DELETE FROM assignments WHERE id = ?", (task_id,))
+                return self.send_json(200, {"ok": True})
+
+            self.send_json(404, {"error": "Endpoint tidak ditemukan."})
+        except ValueError:
+            self.send_json(400, {"error": "ID tidak valid."})
+
+    def remove_upload_file(self, rel_path: str) -> None:
+        if not rel_path.startswith("/uploads/"):
+            return
+        target = (UPLOAD_DIR / rel_path[len("/uploads/"):]).resolve()
+        if str(target).startswith(str(UPLOAD_DIR.resolve())) and target.is_file():
+            target.unlink(missing_ok=True)
+
+    def serve_safe_path(self, base: Path, rel: str) -> None:
+        clean_rel = urllib.parse.unquote(rel).lstrip("/")
+        target = (base / clean_rel).resolve()
+        if not str(target).startswith(str(base.resolve())) or not target.is_file():
+            self.send_json(404, {"error": "File tidak ditemukan."})
+            return
+        self.serve_file(target)
+
+    def serve_file(self, target: Path) -> None:
+        if not target.is_file():
+            self.send_json(404, {"error": "Halaman tidak ditemukan."})
+            return
+        mime, _ = mimetypes.guess_type(str(target))
+        mime = mime or "application/octet-stream"
+        data = target.read_bytes()
+        self.send_response(200)
+        if mime.startswith("text/") or mime == "application/javascript":
+            self.send_header("Content-Type", f"{mime}; charset=utf-8")
+        else:
+            self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    # --- Handlers ---
+    def handle_login(self) -> None:
+        data = self.parse_json_body()
+        username = (data.get("username") or "").strip()
+        password = data.get("password") or ""
+        with get_db() as conn:
+            admin = conn.execute("SELECT * FROM admins WHERE username = ?", (username,)).fetchone()
+            if not admin or not verify_password(password, admin["password_hash"]):
+                return self.send_json(401, {"error": "Username atau password Admin salah."})
+            token = secrets.token_urlsafe(32)
+            expires = (now_wib() + timedelta(days=7)).strftime("%Y-%m-%dT%H:%M")
+            conn.execute("INSERT INTO sessions (token, admin_id, expires_at) VALUES (?, ?, ?)", (token, admin["id"], expires))
+
+        cookie_val = f"bengkel_session={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={7 * 86400}"
+        self.send_json(
+            200,
+            {
+                "ok": True,
+                "admin": {"id": admin["id"], "username": admin["username"], "full_name": admin["full_name"]},
+            },
+            extra_headers=[("Set-Cookie", cookie_val)],
+        )
+
+    def handle_logout(self) -> None:
+        token = self.get_session_token()
+        if token:
+            with get_db() as conn:
+                conn.execute("DELETE FROM sessions WHERE token = ?", (token,))
+        self.send_json(
+            200,
+            {"ok": True},
+            extra_headers=[("Set-Cookie", "bengkel_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0")],
+        )
+
+    def handle_dashboard(self) -> None:
+        with get_db() as conn:
+            total_items = conn.execute("SELECT COUNT(*) FROM inventory").fetchone()[0]
+            total_stock = conn.execute("SELECT COALESCE(SUM(quantity), 0) FROM inventory").fetchone()[0]
+            damaged_items = conn.execute("SELECT COUNT(*) FROM inventory WHERE condition != 'Baik'").fetchone()[0]
+            active_loans = conn.execute("SELECT COUNT(*) FROM loans WHERE status = 'Dipinjam'").fetchone()[0]
+            total_docs = conn.execute("SELECT COUNT(*) FROM documents").fetchone()[0]
+            total_tasks = conn.execute("SELECT COUNT(*) FROM assignments").fetchone()[0]
+            active_tasks = conn.execute(
+                "SELECT COUNT(*) FROM assignments WHERE due_date >= ?", (now_iso(),)
+            ).fetchone()[0]
+            total_submissions = conn.execute("SELECT COUNT(*) FROM submissions").fetchone()[0]
+
+            upcoming = conn.execute(
+                "SELECT id, title, subject, class_name, due_date FROM assignments ORDER BY due_date ASC LIMIT 4"
+            ).fetchall()
+
+        self.send_json(
+            200,
+            {
+                "stats": {
+                    "total_items": total_items,
+                    "total_stock": total_stock,
+                    "damaged_items": damaged_items,
+                    "active_loans": active_loans,
+                    "total_docs": total_docs,
+                    "total_tasks": total_tasks,
+                    "active_tasks": active_tasks,
+                    "total_submissions": total_submissions,
+                },
+                "upcoming_assignments": [dict(r) for r in upcoming],
+                "server_time": now_iso(),
+            },
+        )
+
+    def handle_list_inventory(self, query: dict) -> None:
+        q = (query.get("q", [""])[0] or "").strip()
+        cat = (query.get("category", [""])[0] or "").strip()
+        sql = "SELECT * FROM inventory WHERE 1=1"
+        params: list = []
+        if q:
+            sql += " AND (name LIKE ? OR code LIKE ? OR location LIKE ?)"
+            like = f"%{q}%"
+            params.extend([like, like, like])
+        if cat:
+            sql += " AND category = ?"
+            params.append(cat)
+        sql += " ORDER BY id DESC"
+        with get_db() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        self.send_json(200, [dict(r) for r in rows])
+
+    def handle_create_inventory(self) -> None:
+        data = self.parse_json_body()
+        code = (data.get("code") or "").strip()
+        name = (data.get("name") or "").strip()
+        category = (data.get("category") or "Alat Tangan").strip()
+        if not code or not name:
+            raise ValueError("Kode barang dan nama barang wajib diisi.")
+        qty = int(data.get("quantity") or 0)
+        unit = (data.get("unit") or "Unit").strip()
+        condition = (data.get("condition") or "Baik").strip()
+        location = (data.get("location") or "").strip()
+        notes = (data.get("notes") or "").strip()
+        with get_db() as conn:
+            try:
+                cur = conn.execute(
+                    """
+                    INSERT INTO inventory (code, name, category, quantity, unit, condition, location, notes, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (code, name, category, qty, unit, condition, location, notes, now_iso()),
+                )
+            except sqlite3.IntegrityError:
+                raise ValueError(f"Kode barang '{code}' sudah terdaftar.")
+            row = conn.execute("SELECT * FROM inventory WHERE id = ?", (cur.lastrowid,)).fetchone()
+        self.send_json(201, dict(row))
+
+    def handle_update_inventory(self, item_id: int) -> None:
+        data = self.parse_json_body()
+        with get_db() as conn:
+            existing = conn.execute("SELECT * FROM inventory WHERE id = ?", (item_id,)).fetchone()
+            if not existing:
+                return self.send_json(404, {"error": "Barang tidak ditemukan."})
+            conn.execute(
+                """
+                UPDATE inventory
+                SET code = ?, name = ?, category = ?, quantity = ?, unit = ?, condition = ?, location = ?, notes = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    (data.get("code") or existing["code"]).strip(),
+                    (data.get("name") or existing["name"]).strip(),
+                    (data.get("category") or existing["category"]).strip(),
+                    int(data.get("quantity", existing["quantity"])),
+                    (data.get("unit") or existing["unit"]).strip(),
+                    (data.get("condition") or existing["condition"]).strip(),
+                    (data.get("location") if data.get("location") is not None else existing["location"]).strip(),
+                    (data.get("notes") if data.get("notes") is not None else existing["notes"]).strip(),
+                    now_iso(),
+                    item_id,
+                ),
+            )
+            row = conn.execute("SELECT * FROM inventory WHERE id = ?", (item_id,)).fetchone()
+        self.send_json(200, dict(row))
+
+    def handle_list_loans(self) -> None:
+        with get_db() as conn:
+            rows = conn.execute(
+                """
+                SELECT l.*, i.code AS item_code, i.name AS item_name, i.unit AS item_unit
+                FROM loans l
+                JOIN inventory i ON i.id = l.inventory_id
+                ORDER BY l.id DESC
+                """
+            ).fetchall()
+        self.send_json(200, [dict(r) for r in rows])
+
+    def handle_create_loan(self) -> None:
+        data = self.parse_json_body()
+        inv_id = int(data.get("inventory_id") or 0)
+        borrower_name = (data.get("borrower_name") or "").strip()
+        borrower_class = (data.get("borrower_class") or "").strip()
+        qty = int(data.get("quantity") or 1)
+        notes = (data.get("notes") or "").strip()
+        if not inv_id or not borrower_name or not borrower_class or qty < 1:
+            raise ValueError("Barang, nama peminjam, kelas, dan jumlah wajib diisi.")
+        with get_db() as conn:
+            item = conn.execute("SELECT * FROM inventory WHERE id = ?", (inv_id,)).fetchone()
+            if not item:
+                raise ValueError("Barang inventaris tidak ditemukan.")
+            if item["quantity"] < qty:
+                raise ValueError(f"Stok tidak mencukupi (tersedia: {item['quantity']} {item['unit']}).")
+            conn.execute("UPDATE inventory SET quantity = quantity - ?, updated_at = ? WHERE id = ?", (qty, now_iso(), inv_id))
+            cur = conn.execute(
+                """
+                INSERT INTO loans (inventory_id, borrower_name, borrower_class, quantity, loan_date, status, notes)
+                VALUES (?, ?, ?, ?, ?, 'Dipinjam', ?)
+                """,
+                (inv_id, borrower_name, borrower_class, qty, now_iso(), notes),
+            )
+            row = conn.execute("SELECT * FROM loans WHERE id = ?", (cur.lastrowid,)).fetchone()
+        self.send_json(201, dict(row))
+
+    def handle_return_loan(self, loan_id: int) -> None:
+        with get_db() as conn:
+            loan = conn.execute("SELECT * FROM loans WHERE id = ?", (loan_id,)).fetchone()
+            if not loan:
+                return self.send_json(404, {"error": "Data peminjaman tidak ditemukan."})
+            if loan["status"] == "Dikembalikan":
+                return self.send_json(400, {"error": "Barang sudah dikembalikan sebelumnya."})
+            conn.execute(
+                "UPDATE loans SET status = 'Dikembalikan', return_date = ? WHERE id = ?",
+                (now_iso(), loan_id),
+            )
+            conn.execute(
+                "UPDATE inventory SET quantity = quantity + ?, updated_at = ? WHERE id = ?",
+                (loan["quantity"], now_iso(), loan["inventory_id"]),
+            )
+        self.send_json(200, {"ok": True})
+
+    def handle_list_documents(self, query: dict) -> None:
+        q = (query.get("q", [""])[0] or "").strip()
+        cat = (query.get("category", [""])[0] or "").strip()
+        sql = "SELECT * FROM documents WHERE 1=1"
+        params: list = []
+        if q:
+            sql += " AND (title LIKE ? OR description LIKE ?)"
+            like = f"%{q}%"
+            params.extend([like, like])
+        if cat:
+            sql += " AND category = ?"
+            params.append(cat)
+        sql += " ORDER BY id DESC"
+        with get_db() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        self.send_json(200, [dict(r) for r in rows])
+
+    def handle_create_document(self) -> None:
+        fields, files = self.parse_multipart()
+        title = (fields.get("title") or "").strip()
+        category = (fields.get("category") or "Administrasi").strip()
+        description = (fields.get("description") or "").strip()
+        gdrive_url = (fields.get("gdrive_url") or "").strip()
+        if not title:
+            raise ValueError("Judul dokumen wajib diisi.")
+        file_path, file_name = save_uploaded_file(files.get("file"), DOCS_UPLOAD_DIR)
+        if not file_path and not gdrive_url:
+            raise ValueError("Unggah file dokumen atau sertakan link Google Drive.")
+        with get_db() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO documents (title, category, description, file_path, file_name, gdrive_url, uploaded_by, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (title, category, description, file_path, file_name, gdrive_url, "Admin Bengkel", now_iso()),
+            )
+            row = conn.execute("SELECT * FROM documents WHERE id = ?", (cur.lastrowid,)).fetchone()
+        self.send_json(201, dict(row))
+
+    def handle_list_assignments(self) -> None:
+        with get_db() as conn:
+            rows = conn.execute(
+                """
+                SELECT a.*,
+                       (SELECT COUNT(*) FROM submissions s WHERE s.assignment_id = a.id) AS submission_count
+                FROM assignments a
+                ORDER BY a.due_date ASC, a.id DESC
+                """
+            ).fetchall()
+        self.send_json(200, [dict(r) for r in rows])
+
+    def handle_create_assignment(self) -> None:
+        fields, files = self.parse_multipart()
+        title = (fields.get("title") or "").strip()
+        subject = (fields.get("subject") or "").strip()
+        class_name = (fields.get("class_name") or "").strip()
+        description = (fields.get("description") or "").strip()
+        gdrive_url = (fields.get("gdrive_url") or "").strip()
+        gform_url = (fields.get("gform_url") or "").strip()
+        due_date = (fields.get("due_date") or "").strip()
+        allow_late = 1 if fields.get("allow_late", "1") in ("1", "true", "on", "True") else 0
+
+        if not title or not subject or not class_name or not due_date:
+            raise ValueError("Judul tugas, mata pelajaran, kelas, dan waktu jatuh tempo wajib diisi.")
+        file_path, file_name = save_uploaded_file(files.get("file"), TASKS_UPLOAD_DIR)
+        with get_db() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO assignments (title, subject, class_name, description, gdrive_url, gform_url, file_path, file_name, due_date, allow_late, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (title, subject, class_name, description, gdrive_url, gform_url, file_path, file_name, due_date, allow_late, now_iso()),
+            )
+            row = conn.execute("SELECT * FROM assignments WHERE id = ?", (cur.lastrowid,)).fetchone()
+        self.send_json(201, dict(row))
+
+    def handle_update_assignment(self, task_id: int) -> None:
+        data = self.parse_json_body()
+        with get_db() as conn:
+            existing = conn.execute("SELECT * FROM assignments WHERE id = ?", (task_id,)).fetchone()
+            if not existing:
+                return self.send_json(404, {"error": "Tugas tidak ditemukan."})
+            conn.execute(
+                """
+                UPDATE assignments
+                SET title = ?, subject = ?, class_name = ?, description = ?, gdrive_url = ?, gform_url = ?, due_date = ?, allow_late = ?
+                WHERE id = ?
+                """,
+                (
+                    (data.get("title") or existing["title"]).strip(),
+                    (data.get("subject") or existing["subject"]).strip(),
+                    (data.get("class_name") or existing["class_name"]).strip(),
+                    (data.get("description") if data.get("description") is not None else existing["description"]).strip(),
+                    (data.get("gdrive_url") if data.get("gdrive_url") is not None else existing["gdrive_url"]).strip(),
+                    (data.get("gform_url") if data.get("gform_url") is not None else existing["gform_url"]).strip(),
+                    (data.get("due_date") or existing["due_date"]).strip(),
+                    1 if data.get("allow_late", existing["allow_late"]) else 0,
+                    task_id,
+                ),
+            )
+            row = conn.execute("SELECT * FROM assignments WHERE id = ?", (task_id,)).fetchone()
+        self.send_json(200, dict(row))
+
+    def handle_list_submissions(self, query: dict) -> None:
+        admin = self.get_current_admin()
+        assignment_id = query.get("assignment_id", [""])[0]
+        student_nis = (query.get("nis", [""])[0] or "").strip()
+
+        # Public/student can only check their own submissions by NIS, or Admin sees all
+        if not admin and not student_nis:
+            return self.send_json(401, {"error": "Login Admin diperlukan untuk melihat seluruh pengumpulan tugas."})
+
+        sql = """
+            SELECT s.*, a.title AS assignment_title, a.due_date AS assignment_due_date
+            FROM submissions s
+            JOIN assignments a ON a.id = s.assignment_id
+            WHERE 1=1
+        """
+        params: list = []
+        if assignment_id:
+            sql += " AND s.assignment_id = ?"
+            params.append(int(assignment_id))
+        if not admin and student_nis:
+            sql += " AND s.student_nis = ?"
+            params.append(student_nis)
+        sql += " ORDER BY s.id DESC"
+        with get_db() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        self.send_json(200, [dict(r) for r in rows])
+
+    def handle_create_submission(self) -> None:
+        fields, files = self.parse_multipart()
+        assignment_id = int(fields.get("assignment_id") or 0)
+        student_name = (fields.get("student_name") or "").strip()
+        student_nis = (fields.get("student_nis") or "").strip()
+        student_class = (fields.get("student_class") or "").strip()
+        gdrive_url = (fields.get("gdrive_url") or "").strip()
+        gform_confirmed = 1 if fields.get("gform_confirmed") in ("1", "true", "on", "True") else 0
+        notes = (fields.get("notes") or "").strip()
+
+        if not assignment_id or not student_name or not student_nis or not student_class:
+            raise ValueError("Tugas, Nama Siswa, NIS, dan Kelas wajib diisi.")
+
+        with get_db() as conn:
+            task = conn.execute("SELECT * FROM assignments WHERE id = ?", (assignment_id,)).fetchone()
+            if not task:
+                raise ValueError("Tugas tidak ditemukan.")
+
+            current_time = now_iso()
+            is_late = 1 if current_time > task["due_date"] else 0
+            if is_late and not task["allow_late"]:
+                raise ValueError("Batas waktu pengumpulan (jatuh tempo) tugas ini sudah berakhir dan pengumpulan telah ditutup.")
+
+            file_path, file_name = save_uploaded_file(files.get("file"), SUBMISSIONS_UPLOAD_DIR)
+            if not file_path and not gdrive_url and not gform_confirmed:
+                raise ValueError("Lampirkan file tugas, link Google Drive, atau centang konfirmasi pengisian Google Form.")
+
+            if file_path and gdrive_url:
+                sub_type = "file+gdrive"
+            elif file_path:
+                sub_type = "file"
+            elif gdrive_url:
+                sub_type = "gdrive"
+            else:
+                sub_type = "gform"
+
+            cur = conn.execute(
+                """
+                INSERT INTO submissions (
+                    assignment_id, student_name, student_nis, student_class,
+                    submission_type, file_path, file_name, gdrive_url, gform_confirmed,
+                    notes, submitted_at, is_late
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    assignment_id,
+                    student_name,
+                    student_nis,
+                    student_class,
+                    sub_type,
+                    file_path,
+                    file_name,
+                    gdrive_url,
+                    gform_confirmed,
+                    notes,
+                    current_time,
+                    is_late,
+                ),
+            )
+            row = conn.execute("SELECT * FROM submissions WHERE id = ?", (cur.lastrowid,)).fetchone()
+        self.send_json(201, dict(row))
+
+    def handle_grade_submission(self, sub_id: int) -> None:
+        data = self.parse_json_body()
+        score = data.get("score")
+        score_val = int(score) if score not in (None, "") else None
+        if score_val is not None and (score_val < 0 or score_val > 100):
+            raise ValueError("Nilai harus antara 0 sampai 100.")
+        feedback = (data.get("feedback") or "").strip()
+        with get_db() as conn:
+            existing = conn.execute("SELECT id FROM submissions WHERE id = ?", (sub_id,)).fetchone()
+            if not existing:
+                return self.send_json(404, {"error": "Data pengumpulan tidak ditemukan."})
+            conn.execute("UPDATE submissions SET score = ?, feedback = ? WHERE id = ?", (score_val, feedback, sub_id))
+            row = conn.execute("SELECT * FROM submissions WHERE id = ?", (sub_id,)).fetchone()
+        self.send_json(200, dict(row))
+
+
+if __name__ == "__main__":
+    init_db()
+    server = ThreadingHTTPServer((HOST, PORT), BengkelHandler)
+    print(f"=======================================================")
+    print(f" Sistem Informasi Bengkel - SMK INDUSTRI NASIONAL 1")
+    print(f" Server berjalan di: http://localhost:{PORT}")
+    print(f" Login Admin default: {ADMIN_USERNAME} / {ADMIN_PASSWORD}")
+    print(f"=======================================================")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nServer dihentikan.")
+        server.server_close()
