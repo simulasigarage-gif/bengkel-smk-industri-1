@@ -494,10 +494,19 @@
           </div>
         </div>
         <div id="questionBuilderSection" class="hidden" style="background:#f8fafc;border:1px solid var(--border);border-radius:10px;padding:12px;margin-bottom:12px">
-          <div class="card-header" style="margin-bottom:8px">
+          <div class="card-header" style="margin-bottom:8px;flex-wrap:wrap">
             <strong id="questionBuilderTitle">Daftar Soal</strong>
-            <button type="button" class="btn btn-sm btn-amber" onclick="addQuestionRow()">+ Tambah Soal</button>
+            <div class="btn-group">
+              <label class="btn btn-sm btn-outline" style="cursor:pointer;margin:0">
+                Import Word / Excel
+                <input type="file" id="importQuestionsFile" accept=".docx,.xlsx,.csv" class="hidden" onchange="importQuestionsFromFile(event)" />
+              </label>
+              <button type="button" class="btn btn-sm btn-amber" onclick="addQuestionRow()">+ Tambah Soal</button>
+            </div>
           </div>
+          <p class="muted" style="font-size:12px;margin-bottom:10px">
+            <strong>Format Import:</strong> Word (<code>.docx</code>) gunakan nomor <code>1. ...</code>, opsi <code>A. ... B. ... C. ... D. ...</code>, dan <code>Kunci: A</code>. Excel/CSV (<code>.xlsx/.csv</code>) kolom: <code>Pertanyaan | A | B | C | D | Kunci</code> (atau <code>Pertanyaan | Kunci Jawaban</code> untuk Essay).
+          </p>
           <div id="questionsContainer" style="display:grid;gap:10px"></div>
         </div>
         <div class="form-group">

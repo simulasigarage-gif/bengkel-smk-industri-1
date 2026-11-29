@@ -657,6 +657,31 @@ function collectQuestionsFromBuilder() {
   return result;
 }
 
+async function importQuestionsFromFile(e) {
+  const file = e.target.files[0];
+  if (!file) return;
+  const type = document.getElementById("taskType").value;
+  const fd = new FormData();
+  fd.append("file", file);
+  fd.append("task_type", type);
+  try {
+    const res = await api("/api/assignments/import-questions", { method: "POST", body: fd });
+    collectQuestionsFromBuilder();
+    // Replace single empty starter row if user hasn't typed anything yet
+    if (builderQuestions.length === 1 && !builderQuestions[0].question) {
+      builderQuestions = res.questions;
+    } else {
+      builderQuestions = builderQuestions.concat(res.questions);
+    }
+    renderQuestionsBuilder();
+    showToast(`Berhasil mengimpor ${res.count} soal dari file.`);
+  } catch (err) {
+    showToast(err.message, true);
+  } finally {
+    e.target.value = "";
+  }
+}
+
 function renderQuestionsBuilder() {
   const type = document.getElementById("taskType").value;
   const container = document.getElementById("questionsContainer");
@@ -666,25 +691,27 @@ function renderQuestionsBuilder() {
   }
   container.innerHTML = builderQuestions
     .map((q, idx) => {
+      const no = idx + 1;
       if (type === "mcq") {
         const opts = q.options || { A: "", B: "", C: "", D: "" };
         return `
           <div class="card q-builder-item" style="padding:12px">
             <div class="card-header" style="margin-bottom:8px">
-              <strong>Soal #${idx + 1}</strong>
+              <strong>No. ${no} (Pilihan Ganda)</strong>
               <button type="button" class="btn btn-sm btn-red" onclick="removeQuestionRow(${idx})">Hapus</button>
             </div>
             <div class="form-group">
-              <textarea class="qb-question" rows="2" placeholder="Tulis pertanyaan pilihan ganda..." required>${escapeHtml(q.question || "")}</textarea>
+              <label>Pertanyaan No. ${no} *</label>
+              <textarea class="qb-question" rows="2" placeholder="Tulis pertanyaan nomor ${no}..." required>${escapeHtml(q.question || "")}</textarea>
             </div>
             <div class="form-row">
-              <div class="form-group"><input type="text" class="qb-opt-a" placeholder="Pilihan A" value="${escapeHtml(opts.A || "")}" required /></div>
-              <div class="form-group"><input type="text" class="qb-opt-b" placeholder="Pilihan B" value="${escapeHtml(opts.B || "")}" required /></div>
-              <div class="form-group"><input type="text" class="qb-opt-c" placeholder="Pilihan C" value="${escapeHtml(opts.C || "")}" required /></div>
-              <div class="form-group"><input type="text" class="qb-opt-d" placeholder="Pilihan D" value="${escapeHtml(opts.D || "")}" required /></div>
+              <div class="form-group"><label>A.</label><input type="text" class="qb-opt-a" placeholder="Pilihan A" value="${escapeHtml(opts.A || "")}" required /></div>
+              <div class="form-group"><label>B.</label><input type="text" class="qb-opt-b" placeholder="Pilihan B" value="${escapeHtml(opts.B || "")}" required /></div>
+              <div class="form-group"><label>C.</label><input type="text" class="qb-opt-c" placeholder="Pilihan C" value="${escapeHtml(opts.C || "")}" required /></div>
+              <div class="form-group"><label>D.</label><input type="text" class="qb-opt-d" placeholder="Pilihan D" value="${escapeHtml(opts.D || "")}" required /></div>
             </div>
             <div class="form-group" style="margin-bottom:0">
-              <label>Jawaban yang Benar</label>
+              <label>Jawaban yang Benar (No. ${no})</label>
               <select class="qb-correct">
                 <option value="A" ${q.correct === "A" ? "selected" : ""}>A</option>
                 <option value="B" ${q.correct === "B" ? "selected" : ""}>B</option>
@@ -698,14 +725,15 @@ function renderQuestionsBuilder() {
       return `
         <div class="card q-builder-item" style="padding:12px">
           <div class="card-header" style="margin-bottom:8px">
-            <strong>Soal Essay #${idx + 1}</strong>
+            <strong>No. ${no} (Essay)</strong>
             <button type="button" class="btn btn-sm btn-red" onclick="removeQuestionRow(${idx})">Hapus</button>
           </div>
           <div class="form-group">
-            <textarea class="qb-question" rows="2" placeholder="Tulis pertanyaan essay..." required>${escapeHtml(q.question || "")}</textarea>
+            <label>Pertanyaan No. ${no} *</label>
+            <textarea class="qb-question" rows="2" placeholder="Tulis pertanyaan essay nomor ${no}..." required>${escapeHtml(q.question || "")}</textarea>
           </div>
           <div class="form-group" style="margin-bottom:0">
-            <label>Kunci / Indikator Jawaban Benar (untuk Koreksi Otomatis AI)</label>
+            <label>Kunci / Indikator Jawaban Benar (No. ${no})</label>
             <textarea class="qb-key" rows="2" placeholder="Tulis poin jawaban benar yang diharapkan...">${escapeHtml(q.answer_key || "")}</textarea>
           </div>
         </div>
@@ -968,6 +996,7 @@ async function loadSubmissions() {
               <div class="btn-group">
                 <button class="btn btn-sm btn-outline" onclick="openDetailGradeModalById(${s.id})">Detail / Unduh</button>
                 <button class="btn btn-sm btn-primary admin-only ${state.isAdmin ? "" : "hidden"}" onclick="openGradeModalById(${s.id})">Beri Nilai</button>
+                <button class="btn btn-sm btn-red admin-only ${state.isAdmin ? "" : "hidden"}" onclick="deleteSubmission(${s.id})">Hapus</button>
               </div>
             </td>
           </tr>
@@ -987,6 +1016,19 @@ function openGradeModalById(subId) {
 function openDetailGradeModalById(subId) {
   const sub = state.submissions.find((s) => s.id === subId);
   if (sub) openDetailGradeModal(sub);
+}
+
+async function deleteSubmission(subId) {
+  if (!confirm("Yakin ingin menghapus pengumpulan tugas siswa ini?")) return;
+  try {
+    await api(`/api/submissions/${subId}`, { method: "DELETE" });
+    showToast("Tugas siswa berhasil dihapus.");
+    loadSubmissions();
+    loadAssignments();
+    loadDashboard();
+  } catch (err) {
+    showToast(err.message, true);
+  }
 }
 
 function openGradeModal(sub) {
@@ -1201,7 +1243,7 @@ function openDetailGradeModal(sub) {
           return `
         <div class="report-detail-item">
           <div style="display:flex;justify-content:space-between;gap:8px;margin-bottom:6px;flex-wrap:wrap">
-            <strong>Soal #${d.no}: ${escapeHtml(d.question || "-")}</strong>
+            <strong>${d.no}. ${escapeHtml(d.question || "-")}</strong>
             <div class="badges">
               <span class="badge badge-blue">Similarity: ${sim}%</span>
               <span class="badge ${d.score >= 70 ? "badge-green" : d.score >= 40 ? "badge-amber" : "badge-red"}">Skor: ${d.score}/100</span>
@@ -1210,12 +1252,14 @@ function openDetailGradeModal(sub) {
           <div style="background:#e2e8f0;height:8px;border-radius:999px;overflow:hidden;margin-bottom:8px">
             <div style="width:${Math.max(0, Math.min(100, sim))}%;height:100%;background:${barColor}"></div>
           </div>
-          <div><strong>Jawaban Siswa:</strong> ${escapeHtml(d.student_answer || "-")}</div>
-          ${d.correct_answer ? `<div><strong>Kunci Benar:</strong> ${escapeHtml(d.correct_answer)}</div>` : ""}
-          ${d.answer_key ? `<div><strong>Kunci / Indikator:</strong> ${escapeHtml(d.answer_key)}</div>` : ""}
+          <ul style="margin:0;padding-left:18px;display:grid;gap:4px">
+            <li><strong>Jawaban Siswa:</strong> ${escapeHtml(d.student_answer || "-")}</li>
+            ${d.correct_answer ? `<li><strong>Kunci Benar:</strong> ${escapeHtml(d.correct_answer)}</li>` : ""}
+            ${d.answer_key ? `<li><strong>Kunci / Indikator:</strong> ${escapeHtml(d.answer_key)}</li>` : ""}
+            ${d.formula ? `<li style="color:#1e3a8a"><strong>Perhitungan:</strong> ${escapeHtml(d.formula)}</li>` : ""}
+            <li class="muted"><strong>Alasan Penilaian:</strong> ${escapeHtml(d.reason || "-")}</li>
+          </ul>
           ${matchedKw || missingKw ? `<div class="badges" style="margin-top:6px">${matchedKw}${missingKw}</div>` : ""}
-          ${d.formula ? `<div style="margin-top:5px;font-size:12.5px;color:#1e3a8a"><strong>Perhitungan:</strong> ${escapeHtml(d.formula)}</div>` : ""}
-          <div class="muted" style="margin-top:3px"><strong>Alasan Penilaian:</strong> ${escapeHtml(d.reason || "-")}</div>
         </div>
       `;
         })
