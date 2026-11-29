@@ -2029,17 +2029,36 @@ class BengkelHandler(BaseHTTPRequestHandler):
             text = re.sub(r"\s+", " ", text).strip()
         return text
 
-    def analyze_ai_and_plagiarism(self, conn: sqlite3.Connection, text: str) -> tuple[int, int, str, str]:
+    def analyze_ai_and_plagiarism(self, conn: sqlite3.Connection, text: str, current_nis: str = "") -> dict:
         words = re.findall(r"[a-zA-Z0-9]+", text.lower())
-        if len(words) < 10:
-            return 15, 10, "Teks PDF singkat / berbasis gambar (skor estimasi awal rendah).", "Tidak ditemukan kemiripan dengan materi lain."
+        raw_sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+|\n+", text) if len(s.strip()) >= 5]
+        if not raw_sentences and text.strip():
+            raw_sentences = [text.strip()]
 
-        # 1. AI Detector heuristic (burstiness, cliché AI transitions, vocabulary uniformity)
-        sentences = [s.strip() for s in re.split(r"[.!?]+", text) if len(s.strip().split()) >= 3]
+        tips = [
+            "Tulis ulang kalimat yang ditandai warna oranye/merah dengan gaya bahasa Anda sendiri (parafrase natural).",
+            "Tambahkan contoh nyata dari pengalaman praktik Anda langsung di bengkel SMK INDUSTRI NASIONAL 1 (misal langkah bongkar-pasang, ukuran alat, atau kendala yang Anda temui).",
+            "Variasikan panjang pendek kalimat dan hindari pengulangan kata sambung kaku seperti 'selain itu', 'oleh karena itu', atau 'kesimpulannya' secara berturut-turut.",
+            "Jangan menyalin materi milik teman atau langsung dari AI/internet tanpa diolah kembali, serta cantumkan sumber referensi jika mengutip.",
+        ]
+
+        if len(words) < 10:
+            return {
+                "ai_score": 15,
+                "plagiarism_score": 10,
+                "ai_notes": "Teks PDF singkat / berbasis gambar (skor estimasi awal rendah).",
+                "plagiarism_notes": "Tidak ditemukan kemiripan dengan materi lain.",
+                "peer_matches": [],
+                "sentences_analysis": [{"text": text[:500] or "(Teks PDF sangat singkat)", "flag": "ok", "reason": "Aman"}],
+                "tips": tips,
+                "peer_conflict": False,
+            }
+
         ai_phrases = [
             "selain itu", "oleh karena itu", "kesimpulannya", "penting untuk dicatat",
             "dalam era", "secara keseluruhan", "tidak dapat dipungkiri", "berperan penting",
             "dapat disimpulkan", "merupakan salah satu", "secara signifikan", "dengan demikian",
+            "hal ini menunjukkan bahwa", "berdasarkan hal tersebut", "pada dasarnya",
             "in conclusion", "furthermore", "moreover", "it is important to note",
         ]
         lower_text = text.lower()
@@ -2048,8 +2067,9 @@ class BengkelHandler(BaseHTTPRequestHandler):
 
         # Sentence length uniformity (low variance = more AI-like)
         uniformity_score = 0.0
-        if len(sentences) >= 3:
-            lens = [len(s.split()) for s in sentences]
+        avg_len = 0.0
+        if len(raw_sentences) >= 3:
+            lens = [len(s.split()) for s in raw_sentences]
             avg_len = sum(lens) / len(lens)
             var = sum((l - avg_len) ** 2 for l in lens) / len(lens)
             std = var ** 0.5
@@ -2061,7 +2081,6 @@ class BengkelHandler(BaseHTTPRequestHandler):
             else:
                 uniformity_score = 8.0
 
-        # Repetition of 4-grams inside own text
         ngrams = [tuple(words[i:i + 4]) for i in range(max(0, len(words) - 3))]
         unique_ratio = (len(set(ngrams)) / len(ngrams)) if ngrams else 1.0
         rep_penalty = max(0.0, (1.0 - unique_ratio) * 60.0)
@@ -2069,40 +2088,102 @@ class BengkelHandler(BaseHTTPRequestHandler):
         ai_score = int(min(98, max(5, round(uniformity_score + min(45.0, phrase_density * 18.0) + rep_penalty))))
         ai_notes = (
             f"Terdeteksi {phrase_hits} frasa pola AI, keragaman struktur kalimat "
-            f"{'seragam' if uniformity_score >= 30 else 'cukup alami'} (Estimasi AI: {ai_score}%)."
+            f"{'seragam' if uniformity_score >= 30 else 'cukup alami'} (Skor AI: {ai_score}%)."
         )
 
-        # 2. Plagiarism checker against existing sidang_submissions + internal duplication
+        # 2. Plagiarism checker against ALL other students' sidang_submissions
         existing_rows = conn.execute(
-            "SELECT id, student_name, extracted_text FROM sidang_submissions WHERE extracted_text != '' AND status IN ('approved', 'approved_appeal')"
+            "SELECT id, student_name, student_nis, student_class, extracted_text FROM sidang_submissions WHERE extracted_text != '' AND status IN ('approved', 'approved_appeal', 'pending_review')"
         ).fetchall()
 
         max_plag = 0
-        matched_student = ""
-        shingles_new = {tuple(words[i:i + 5]) for i in range(max(0, len(words) - 4))}
+        peer_matches = []
+        shingles_new = {tuple(words[i:i + 4]) for i in range(max(0, len(words) - 3))}
+        peer_shingles_map: list[tuple[str, str, set]] = []
+
         for row in existing_rows:
+            if current_nis and (row["student_nis"] or "").strip().lower() == current_nis.strip().lower():
+                continue
             ex_words = re.findall(r"[a-zA-Z0-9]+", (row["extracted_text"] or "").lower())
             if len(ex_words) < 10:
                 continue
-            shingles_old = {tuple(ex_words[i:i + 5]) for i in range(max(0, len(ex_words) - 4))}
+            shingles_old = {tuple(ex_words[i:i + 4]) for i in range(max(0, len(ex_words) - 3))}
             if shingles_new and shingles_old:
                 overlap = len(shingles_new & shingles_old) / len(shingles_new)
                 pct = int(round(overlap * 100))
+                if pct >= 15:
+                    peer_matches.append({
+                        "student_name": row["student_name"],
+                        "student_class": row["student_class"],
+                        "similarity_pct": pct,
+                    })
+                    peer_shingles_map.append((row["student_name"], row["student_class"], shingles_old))
                 if pct > max_plag:
                     max_plag = pct
-                    matched_student = row["student_name"]
 
+        peer_matches.sort(key=lambda x: x["similarity_pct"], reverse=True)
         internal_dup = int(round(max(0.0, (1.0 - unique_ratio) * 80.0)))
-        plagiarism_score = max(max_plag, internal_dup)
-        plagiarism_score = int(min(99, max(2, plagiarism_score)))
-        if max_plag > 15 and matched_student:
-            plag_notes = f"Kemiripan {max_plag}% terdeteksi dengan materi milik {matched_student}."
+        plagiarism_score = int(min(99, max(2, max(max_plag, internal_dup))))
+        peer_conflict = max_plag >= 50
+
+        if peer_matches:
+            top = peer_matches[0]
+            plag_notes = f"Terdeteksi kesamaan {top['similarity_pct']}% dengan materi milik {top['student_name']} ({top['student_class']})."
         elif internal_dup > 20:
             plag_notes = f"Terdeteksi pengulangan teks internal sebesar {internal_dup}%."
         else:
-            plag_notes = f"Tidak ditemukan kemiripan signifikan dengan dokumen lain (Plagiarism: {plagiarism_score}%)."
+            plag_notes = f"Tidak ditemukan kemiripan signifikan dengan materi siswa lain (Plagiarism: {plagiarism_score}%)."
 
-        return ai_score, plagiarism_score, ai_notes, plag_notes
+        # 3. Sentence-level SciSpace-style color analysis
+        seen_sent_ngrams: set[tuple] = set()
+        sentences_analysis = []
+        for s in raw_sentences[:80]:
+            s_lower = s.lower()
+            s_words = re.findall(r"[a-zA-Z0-9]+", s_lower)
+            s_ngrams = {tuple(s_words[i:i + 4]) for i in range(max(0, len(s_words) - 3))}
+
+            matched_ai_phrases = [p for p in ai_phrases if p in s_lower]
+            is_ai = bool(matched_ai_phrases) or (uniformity_score >= 30 and avg_len > 0 and abs(len(s.split()) - avg_len) <= 2)
+
+            plag_owner = ""
+            if s_ngrams:
+                for p_name, p_cls, p_shingles in peer_shingles_map:
+                    if len(s_ngrams & p_shingles) / len(s_ngrams) >= 0.4:
+                        plag_owner = f"{p_name} ({p_cls})"
+                        break
+            is_dup = bool(s_ngrams and (len(s_ngrams & seen_sent_ngrams) / len(s_ngrams)) >= 0.6)
+            seen_sent_ngrams.update(s_ngrams)
+            is_plag = bool(plag_owner) or is_dup
+
+            if is_ai and is_plag:
+                flag = "both"
+                reason = f"Terindikasi pola AI & Plagiarism ({plag_owner or 'duplikasi teks'})."
+            elif is_plag:
+                flag = "plagiarism"
+                reason = f"Sama dengan materi milik {plag_owner}." if plag_owner else "Duplikasi kalimat di dalam dokumen."
+            elif is_ai:
+                flag = "ai"
+                reason = (
+                    f"Mengandung frasa pola AI ({', '.join(matched_ai_phrases)})."
+                    if matched_ai_phrases
+                    else "Panjang & struktur kalimat sangat seragam khas AI."
+                )
+            else:
+                flag = "ok"
+                reason = "Kalimat terlihat natural & original."
+
+            sentences_analysis.append({"text": s, "flag": flag, "reason": reason})
+
+        return {
+            "ai_score": ai_score,
+            "plagiarism_score": plagiarism_score,
+            "ai_notes": ai_notes,
+            "plagiarism_notes": plag_notes,
+            "peer_matches": peer_matches,
+            "sentences_analysis": sentences_analysis,
+            "tips": tips,
+            "peer_conflict": peer_conflict,
+        }
 
     def handle_list_sidang(self, query: dict) -> None:
         is_admin = self.get_current_admin() is not None
@@ -2155,8 +2236,17 @@ class BengkelHandler(BaseHTTPRequestHandler):
 
         extracted_text = self.extract_pdf_text(file_info["content"])
         with get_db() as conn:
-            ai_score, plag_score, ai_notes, plag_notes = self.analyze_ai_and_plagiarism(conn, extracted_text)
-            if ai_score > 70 or plag_score > 70:
+            report = self.analyze_ai_and_plagiarism(conn, extracted_text, current_nis=student_nis)
+            ai_score = report["ai_score"]
+            plag_score = report["plagiarism_score"]
+            ai_notes = report["ai_notes"]
+            plag_notes = report["plagiarism_notes"]
+            if ai_score > 70 or plag_score > 70 or report["peer_conflict"]:
+                reason_msg = (
+                    f"Upload ditolak! {plag_notes}"
+                    if report["peer_conflict"] and ai_score <= 70 and plag_score <= 70
+                    else "Upload ditolak! Nilai AI Detector atau Plagiarism di atas 70%."
+                )
                 return self.send_json(
                     200,
                     {
@@ -2165,7 +2255,10 @@ class BengkelHandler(BaseHTTPRequestHandler):
                         "plagiarism_score": plag_score,
                         "ai_notes": ai_notes,
                         "plagiarism_notes": plag_notes,
-                        "message": "Upload ditolak! Nilai AI Detector atau Plagiarism di atas 70%. Anda dapat mengajukan Sanggahan dengan mengunggah screenshot JPG hasil pengecekan.",
+                        "peer_matches": report["peer_matches"],
+                        "sentences_analysis": report["sentences_analysis"],
+                        "tips": report["tips"],
+                        "message": f"{reason_msg} Lihat laporan penandaan warna di bawah atau ajukan Sanggahan (screenshot JPG).",
                     },
                 )
 
