@@ -482,6 +482,8 @@ class BengkelHandler(BaseHTTPRequestHandler):
             if not self.require_admin():
                 return
             return self.handle_get_ai_setting()
+        if path == "/api/settings/gdrive":
+            return self.handle_get_gdrive_setting()
 
         if path == "/api/dashboard":
             return self.handle_dashboard()
@@ -526,6 +528,10 @@ class BengkelHandler(BaseHTTPRequestHandler):
                 if not self.require_admin():
                     return
                 return self.handle_save_ai_setting()
+            if path == "/api/settings/gdrive":
+                if not self.require_admin():
+                    return
+                return self.handle_save_gdrive_setting()
             if path == "/api/branding/logo":
                 if not self.require_admin():
                     return
@@ -1002,7 +1008,7 @@ class BengkelHandler(BaseHTTPRequestHandler):
         due_date = (fields.get("due_date") or "").strip()
         allow_late = 1 if fields.get("allow_late", "1") in ("1", "true", "on", "True") else 0
         task_type = (fields.get("task_type") or "upload").strip()
-        if task_type not in ("upload", "mcq", "essay"):
+        if task_type not in ("upload", "mcq", "essay", "notes"):
             task_type = "upload"
         grading_mode = (fields.get("grading_mode") or "manual").strip()
         if grading_mode not in ("auto", "manual"):
@@ -1652,6 +1658,27 @@ class BengkelHandler(BaseHTTPRequestHandler):
             else:
                 conn.execute("DELETE FROM settings WHERE key = 'gemini_api_key'")
         self.send_json(200, {"ok": True, "configured": bool(api_key)})
+
+    def handle_get_gdrive_setting(self) -> None:
+        with get_db() as conn:
+            row = conn.execute("SELECT value FROM settings WHERE key = 'gdrive_webapp_url'").fetchone()
+        url = (row["value"] if row else "").strip()
+        self.send_json(200, {"enabled": bool(url), "webapp_url": url})
+
+    def handle_save_gdrive_setting(self) -> None:
+        data = self.parse_json_body()
+        webapp_url = (data.get("webapp_url") or "").strip()
+        if webapp_url and not webapp_url.startswith("https://script.google.com/"):
+            raise ValueError("URL harus berupa Google Apps Script Web App (https://script.google.com/...).")
+        with get_db() as conn:
+            if webapp_url:
+                conn.execute(
+                    "INSERT INTO settings (key, value) VALUES ('gdrive_webapp_url', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (webapp_url,),
+                )
+            else:
+                conn.execute("DELETE FROM settings WHERE key = 'gdrive_webapp_url'")
+        self.send_json(200, {"ok": True, "enabled": bool(webapp_url), "webapp_url": webapp_url})
 
     def grade_essay_with_gemini(self, api_key: str, questions: list, answers: list) -> tuple[int, str, list] | None:
         items_text = []
