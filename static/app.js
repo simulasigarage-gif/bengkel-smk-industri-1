@@ -24,13 +24,40 @@ function showToast(msg, isError = false) {
   showToast._timer = setTimeout(() => el.classList.add("hidden"), 3500);
 }
 
+function sleepMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 async function api(url, options = {}) {
-  const res = await fetch(url, options);
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw new Error(data.error || "Terjadi kesalahan pada server.");
+  const { staggerQueue = false, ...fetchOpts } = options;
+  if (staggerQueue) {
+    // Spread simultaneous classroom submissions (e.g. 60 students) across a 0.3s - 2.4s window
+    const jitterMs = 300 + Math.floor(Math.random() * 2100);
+    await sleepMs(jitterMs);
   }
-  return data;
+
+  const maxAttempts = 3;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const res = await fetch(url, fetchOpts);
+      if ((res.status === 502 || res.status === 503 || res.status === 504 || res.status === 429) && attempt < maxAttempts) {
+        await sleepMs(800 * attempt + Math.floor(Math.random() * 1200));
+        continue;
+      }
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || "Terjadi kesalahan pada server.");
+      }
+      return data;
+    } catch (err) {
+      const isNetworkErr = err instanceof TypeError;
+      if (isNetworkErr && attempt < maxAttempts) {
+        await sleepMs(800 * attempt + Math.floor(Math.random() * 1200));
+        continue;
+      }
+      throw err;
+    }
+  }
 }
 
 function openModal(id) {
@@ -1141,8 +1168,15 @@ async function submitStudentTask(e) {
   }
   fd.append("answers_json", JSON.stringify(answers));
 
+  const submitBtn = e.target.querySelector('button[type="submit"]');
+  const origText = submitBtn ? submitBtn.textContent : "Kirim Tugas";
+  if (submitBtn) {
+    submitBtn.disabled = true;
+    submitBtn.textContent = "Antrean Pengiriman...";
+  }
+
   try {
-    const res = await api("/api/submissions", { method: "POST", body: fd });
+    const res = await api("/api/submissions", { method: "POST", body: fd, staggerQueue: true });
     if (res.score !== null && res.score !== undefined) {
       showToast(`Tugas terkirim! Nilai otomatis Anda: ${res.score}`);
     } else {
@@ -1159,6 +1193,11 @@ async function submitStudentTask(e) {
     }
   } catch (err) {
     showToast(err.message, true);
+  } finally {
+    if (submitBtn) {
+      submitBtn.disabled = false;
+      submitBtn.textContent = origText;
+    }
   }
 }
 
@@ -1876,8 +1915,15 @@ async function submitSidangUpload(e) {
   resBox.classList.add("hidden");
   appealBox.classList.add("hidden");
 
+  const submitBtn = e.target.querySelector('button[type="submit"]');
+  const origText = submitBtn ? submitBtn.textContent : "Cek AI & Plagiarism lalu Unggah";
+  if (submitBtn) {
+    submitBtn.disabled = true;
+    submitBtn.textContent = "Memproses dalam Antrean...";
+  }
+
   try {
-    const res = await api("/api/sidang/upload", { method: "POST", body: fd });
+    const res = await api("/api/sidang/upload", { method: "POST", body: fd, staggerQueue: true });
     if (res.allowed) {
       const sub = res.submission;
       resBox.className = "banner-info mt-20";
@@ -1976,11 +2022,22 @@ async function submitSidangUpload(e) {
     }
   } catch (err) {
     showToast(err.message, true);
+  } finally {
+    if (submitBtn) {
+      submitBtn.disabled = false;
+      submitBtn.textContent = origText;
+    }
   }
 }
 
 async function submitSidangAppeal(e) {
   e.preventDefault();
+  const submitBtn = e.target.querySelector('button[type="submit"]');
+  const origText = submitBtn ? submitBtn.textContent : "Kirim Sanggahan ke Guru";
+  if (submitBtn) {
+    submitBtn.disabled = true;
+    submitBtn.textContent = "Mengirim dalam Antrean...";
+  }
   const fd = new FormData();
   fd.append("student_name", document.getElementById("sidangName").value);
   fd.append("student_nis", document.getElementById("sidangNis").value);
@@ -1995,13 +2052,18 @@ async function submitSidangAppeal(e) {
   if (imgFile) fd.append("screenshot", imgFile);
 
   try {
-    await api("/api/sidang/appeal", { method: "POST", body: fd });
+    await api("/api/sidang/appeal", { method: "POST", body: fd, staggerQueue: true });
     showToast("Sanggahan berhasil dikirim! Menunggu peninjauan (ACC / Tidak) dari Guru.");
     document.getElementById("sidangAppealForm").reset();
     document.getElementById("sidangAppealBox").classList.add("hidden");
     loadSidangList();
   } catch (err) {
     showToast(err.message, true);
+  } finally {
+    if (submitBtn) {
+      submitBtn.disabled = false;
+      submitBtn.textContent = origText;
+    }
   }
 }
 
