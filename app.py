@@ -1,6 +1,7 @@
 import csv
 import difflib
 import email.parser
+import gzip
 import hashlib
 import hmac
 import io
@@ -20,6 +21,8 @@ from datetime import datetime, timedelta, timezone
 from http import cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+_STATIC_CACHE: dict[tuple[str, int, bool], tuple[str, bytes]] = {}
 
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
@@ -68,10 +71,52 @@ def get_db() -> sqlite3.Connection:
     conn = sqlite3.connect(DB_PATH, timeout=30.0, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
-    conn.execute("PRAGMA journal_mode = WAL")
-    conn.execute("PRAGMA synchronous = NORMAL")
-    conn.execute("PRAGMA busy_timeout = 30000")
+    conn.execute("PRAGMA busy_timeout = 10000")
     return conn
+
+
+def normalize_class_label(value: str) -> str:
+    return re.sub(r"\s+", " ", (value or "").strip()).upper()
+
+
+def compact_class_key(value: str) -> str:
+    return re.sub(r"[^A-Z0-9]", "", (value or "").upper())
+
+
+def normalize_nis_key(value: str) -> str:
+    s = (value or "").strip()
+    if s.endswith(".0"):
+        s = s[:-2]
+    cleaned = re.sub(r"[^a-z0-9]", "", s.lower())
+    if not cleaned:
+        return ""
+    return cleaned.lstrip("0") or "0"
+
+
+def normalize_name_key(value: str) -> str:
+    return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9\s]", " ", (value or "").lower())).strip()
+
+
+def names_fuzzy_match(student_name: str, sub_name: str) -> float:
+    """Return similarity score [0.0..1.0] for matching student roster name against submission name."""
+    if not student_name or not sub_name:
+        return 0.0
+    if student_name == sub_name:
+        return 1.0
+    ratio = difflib.SequenceMatcher(None, student_name, sub_name).ratio()
+    s_tokens = student_name.split()
+    sub_tokens = sub_name.split()
+    if len(sub_tokens) >= 2 and len(s_tokens) >= 2:
+        # Handle initials like "m rizky" vs "muhammad rizky" or middle name omitted
+        matched_tokens = 0
+        for st_t in sub_tokens:
+            if any(t == st_t or (len(st_t) == 1 and t.startswith(st_t)) or difflib.SequenceMatcher(None, t, st_t).ratio() >= 0.85 for t in s_tokens):
+                matched_tokens += 1
+        token_cov = matched_tokens / max(len(sub_tokens), len(s_tokens))
+        min_cov = matched_tokens / min(len(sub_tokens), len(s_tokens))
+        if min_cov == 1.0 and matched_tokens >= 2:
+            ratio = max(ratio, 0.85 + 0.1 * token_cov)
+    return ratio
 
 
 def hash_password(password: str, salt: str | None = None) -> str:
@@ -110,6 +155,8 @@ def save_uploaded_file(file_info: dict | None, target_dir: Path) -> tuple[str | 
 def init_db() -> None:
     ensure_dirs()
     with get_db() as conn:
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA synchronous = NORMAL")
         conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS admins (
@@ -260,8 +307,10 @@ def init_db() -> None:
             );
             CREATE INDEX IF NOT EXISTS idx_submissions_assignment ON submissions(assignment_id);
             CREATE INDEX IF NOT EXISTS idx_submissions_class ON submissions(student_class);
+            CREATE INDEX IF NOT EXISTS idx_submissions_class_assign ON submissions(student_class, assignment_id);
             CREATE INDEX IF NOT EXISTS idx_submissions_nis ON submissions(student_nis);
             CREATE INDEX IF NOT EXISTS idx_students_class ON students(class_name);
+            CREATE INDEX IF NOT EXISTS idx_students_class_absent ON students(class_name, absent_no, name);
             CREATE INDEX IF NOT EXISTS idx_sidang_status ON sidang_submissions(status);
             """
         )
@@ -374,10 +423,19 @@ class BengkelHandler(BaseHTTPRequestHandler):
         # Keep console output clean and readable
         print(f"[{now_wib().strftime('%H:%M:%S')}] {self.address_string()} - {format % args}")
 
+    def accepts_gzip(self) -> bool:
+        return "gzip" in (self.headers.get("Accept-Encoding") or "").lower()
+
     def send_json(self, status: int, data: dict | list, extra_headers: list[tuple[str, str]] | None = None) -> None:
-        payload = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        payload = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        use_gzip = len(payload) >= 512 and self.accepts_gzip()
+        if use_gzip:
+            payload = gzip.compress(payload, compresslevel=5)
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Vary", "Accept-Encoding")
+        if use_gzip:
+            self.send_header("Content-Encoding", "gzip")
         self.send_header("Content-Length", str(len(payload)))
         self.send_header("Cache-Control", "no-store")
         if extra_headers:
@@ -478,6 +536,9 @@ class BengkelHandler(BaseHTTPRequestHandler):
             admin = self.get_current_admin()
             return self.send_json(200, {"authenticated": admin is not None, "admin": admin})
 
+        if path == "/api/bootstrap":
+            return self.handle_bootstrap()
+
         if path == "/api/settings/ai":
             if not self.require_admin():
                 return
@@ -506,6 +567,12 @@ class BengkelHandler(BaseHTTPRequestHandler):
             return self.handle_download_template(query)
         if path == "/api/submissions":
             return self.handle_list_submissions(query)
+        if path.startswith("/api/submissions/"):
+            try:
+                sub_id = int(path.split("/")[-1])
+            except ValueError:
+                return self.send_json(400, {"error": "ID pengumpulan tidak valid."})
+            return self.handle_get_submission_detail(sub_id, query)
         if path == "/api/students":
             return self.handle_list_students(query)
         if path == "/api/students/template":
@@ -715,18 +782,54 @@ class BengkelHandler(BaseHTTPRequestHandler):
         if not target.is_file():
             self.send_json(404, {"error": "Halaman tidak ditemukan."})
             return
+        st = target.stat()
+        etag = f'"{st.st_mtime_ns:x}-{st.st_size:x}"'
         mime, _ = mimetypes.guess_type(str(target))
         mime = mime or "application/octet-stream"
-        data = target.read_bytes()
+        is_text_like = mime.startswith("text/") or mime in (
+            "application/javascript",
+            "text/javascript",
+            "image/svg+xml",
+            "application/json",
+        )
+        if mime.startswith("image/"):
+            cache_header = "public, max-age=86400"
+        elif mime in ("text/css", "application/javascript", "text/javascript"):
+            cache_header = "public, max-age=86400"
+        elif target.name == "index.html":
+            cache_header = "no-cache"
+        else:
+            cache_header = "public, max-age=3600"
+
+        if self.headers.get("If-None-Match") == etag:
+            self.send_response(304)
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", cache_header)
+            self.end_headers()
+            return
+
+        want_gzip = is_text_like and st.st_size >= 512 and self.accepts_gzip()
+        cache_key = (str(target), st.st_mtime_ns, want_gzip)
+        cached = _STATIC_CACHE.get(cache_key)
+        if cached is not None:
+            data = cached[1]
+        else:
+            raw_data = target.read_bytes()
+            data = gzip.compress(raw_data, compresslevel=6) if want_gzip else raw_data
+            if st.st_size <= 1024 * 1024:
+                _STATIC_CACHE.clear() if len(_STATIC_CACHE) > 64 else None
+                _STATIC_CACHE[cache_key] = (etag, data)
+
         self.send_response(200)
         if mime.startswith("text/") or mime == "application/javascript":
             self.send_header("Content-Type", f"{mime}; charset=utf-8")
         else:
             self.send_header("Content-Type", mime)
-        if mime.startswith("image/"):
-            self.send_header("Cache-Control", "public, max-age=3600")
-        elif mime in ("text/css", "application/javascript", "text/javascript"):
-            self.send_header("Cache-Control", "public, max-age=120")
+        self.send_header("ETag", etag)
+        self.send_header("Cache-Control", cache_header)
+        if want_gzip:
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Vary", "Accept-Encoding")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
@@ -765,19 +868,79 @@ class BengkelHandler(BaseHTTPRequestHandler):
             extra_headers=[("Set-Cookie", "bengkel_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0")],
         )
 
-    def handle_dashboard(self) -> None:
+    def handle_bootstrap(self) -> None:
+        token = self.get_session_token()
+        admin = None
+        ts = now_iso()
         with get_db() as conn:
-            total_items = conn.execute("SELECT COUNT(*) FROM inventory").fetchone()[0]
-            total_stock = conn.execute("SELECT COALESCE(SUM(quantity), 0) FROM inventory").fetchone()[0]
-            damaged_items = conn.execute("SELECT COUNT(*) FROM inventory WHERE condition != 'Baik'").fetchone()[0]
+            if token:
+                row = conn.execute(
+                    """
+                    SELECT a.id, a.username, a.full_name, s.expires_at
+                    FROM sessions s
+                    JOIN admins a ON a.id = s.admin_id
+                    WHERE s.token = ?
+                    """,
+                    (token,),
+                ).fetchone()
+                if row and row["expires_at"] >= ts:
+                    admin = {"id": row["id"], "username": row["username"], "full_name": row["full_name"]}
+                elif row:
+                    conn.execute("DELETE FROM sessions WHERE token = ?", (token,))
+
+            logo_row = conn.execute("SELECT value FROM settings WHERE key = 'school_logo_url'").fetchone()
+            announcements = conn.execute("SELECT * FROM announcements ORDER BY id DESC").fetchall()
+            inv_agg = conn.execute(
+                "SELECT COUNT(*) AS total_items, COALESCE(SUM(quantity), 0) AS total_stock, "
+                "SUM(CASE WHEN condition != 'Baik' THEN 1 ELSE 0 END) AS damaged_items FROM inventory"
+            ).fetchone()
             active_loans = conn.execute("SELECT COUNT(*) FROM loans WHERE status = 'Dipinjam'").fetchone()[0]
             total_docs = conn.execute("SELECT COUNT(*) FROM documents").fetchone()[0]
-            total_tasks = conn.execute("SELECT COUNT(*) FROM assignments").fetchone()[0]
-            active_tasks = conn.execute(
-                "SELECT COUNT(*) FROM assignments WHERE due_date >= ?", (now_iso(),)
-            ).fetchone()[0]
+            task_agg = conn.execute(
+                "SELECT COUNT(*) AS total_tasks, SUM(CASE WHEN due_date >= ? THEN 1 ELSE 0 END) AS active_tasks FROM assignments",
+                (ts,),
+            ).fetchone()
             total_submissions = conn.execute("SELECT COUNT(*) FROM submissions").fetchone()[0]
+            upcoming = conn.execute(
+                "SELECT id, title, subject, class_name, due_date FROM assignments ORDER BY due_date ASC LIMIT 4"
+            ).fetchall()
 
+        self.send_json(
+            200,
+            {
+                "authenticated": admin is not None,
+                "admin": admin,
+                "logo_url": logo_row["value"] if logo_row else "",
+                "announcements": [dict(r) for r in announcements],
+                "stats": {
+                    "total_items": inv_agg["total_items"] or 0,
+                    "total_stock": inv_agg["total_stock"] or 0,
+                    "damaged_items": inv_agg["damaged_items"] or 0,
+                    "active_loans": active_loans,
+                    "total_docs": total_docs,
+                    "total_tasks": task_agg["total_tasks"] or 0,
+                    "active_tasks": task_agg["active_tasks"] or 0,
+                    "total_submissions": total_submissions,
+                },
+                "upcoming_assignments": [dict(r) for r in upcoming],
+                "server_time": ts,
+            },
+        )
+
+    def handle_dashboard(self) -> None:
+        ts = now_iso()
+        with get_db() as conn:
+            inv_agg = conn.execute(
+                "SELECT COUNT(*) AS total_items, COALESCE(SUM(quantity), 0) AS total_stock, "
+                "SUM(CASE WHEN condition != 'Baik' THEN 1 ELSE 0 END) AS damaged_items FROM inventory"
+            ).fetchone()
+            active_loans = conn.execute("SELECT COUNT(*) FROM loans WHERE status = 'Dipinjam'").fetchone()[0]
+            total_docs = conn.execute("SELECT COUNT(*) FROM documents").fetchone()[0]
+            task_agg = conn.execute(
+                "SELECT COUNT(*) AS total_tasks, SUM(CASE WHEN due_date >= ? THEN 1 ELSE 0 END) AS active_tasks FROM assignments",
+                (ts,),
+            ).fetchone()
+            total_submissions = conn.execute("SELECT COUNT(*) FROM submissions").fetchone()[0]
             upcoming = conn.execute(
                 "SELECT id, title, subject, class_name, due_date FROM assignments ORDER BY due_date ASC LIMIT 4"
             ).fetchall()
@@ -786,17 +949,17 @@ class BengkelHandler(BaseHTTPRequestHandler):
             200,
             {
                 "stats": {
-                    "total_items": total_items,
-                    "total_stock": total_stock,
-                    "damaged_items": damaged_items,
+                    "total_items": inv_agg["total_items"] or 0,
+                    "total_stock": inv_agg["total_stock"] or 0,
+                    "damaged_items": inv_agg["damaged_items"] or 0,
                     "active_loans": active_loans,
                     "total_docs": total_docs,
-                    "total_tasks": total_tasks,
-                    "active_tasks": active_tasks,
+                    "total_tasks": task_agg["total_tasks"] or 0,
+                    "active_tasks": task_agg["active_tasks"] or 0,
                     "total_submissions": total_submissions,
                 },
                 "upcoming_assignments": [dict(r) for r in upcoming],
-                "server_time": now_iso(),
+                "server_time": ts,
             },
         )
 
@@ -1404,62 +1567,131 @@ class BengkelHandler(BaseHTTPRequestHandler):
         self.send_json(200, {"ok": True, "deleted": len(ids)})
 
     def task_applies_to_class(self, task_class: str, selected_class: str) -> bool:
-        tc = (task_class or "").lower().strip()
-        sc = (selected_class or "").lower().strip()
+        tc = normalize_class_label(task_class)
+        sc = normalize_class_label(selected_class)
         if not tc or not sc:
             return True
-        if "semua" in tc or "all" in tc:
+        if "SEMUA" in tc or "ALL" in tc:
             return True
-        if sc in tc:
+        sc_compact = compact_class_key(sc)
+        tc_compact = compact_class_key(tc)
+        if sc_compact and sc_compact in tc_compact:
             return True
-        # Support patterns like "X TBSM 1 & 2" -> matches "X TBSM 1" and "X TBSM 2"
+
         parts = sc.split()
-        if len(parts) == 3 and parts[0] in tc and parts[1] in tc and parts[2] in tc:
+        if len(parts) >= 3:
+            grade, major, num = parts[0], parts[1], parts[2]
+            has_grade = bool(re.search(rf"\b{re.escape(grade)}\b", tc))
+            has_major = (major in tc) or ("TBSM" not in tc and has_grade)
+            if has_grade and has_major:
+                nums_in_tc = set(re.findall(r"\b(\d+)\b", tc))
+                if not nums_in_tc or num in nums_in_tc:
+                    return True
+        elif all(re.search(rf"\b{re.escape(p)}\b", tc) for p in parts):
             return True
         return False
 
     def handle_list_students(self, query: dict) -> None:
         class_name = (query.get("class_name", [""])[0] or "").strip()
         if not class_name:
-            return self.send_json(200, {"students": [], "assignments": []})
+            return self.send_json(200, {"students": [], "assignments": [], "unmatched_submissions": []})
 
+        target_cls_compact = compact_class_key(class_name)
         is_admin = self.get_current_admin() is not None
         with get_db() as conn:
-            stu_rows = conn.execute(
-                "SELECT * FROM students WHERE class_name = ? ORDER BY absent_no ASC, name ASC",
-                (class_name,),
+            all_stu_rows = conn.execute(
+                "SELECT * FROM students ORDER BY absent_no ASC, name ASC"
             ).fetchall()
+            stu_rows = [r for r in all_stu_rows if compact_class_key(r["class_name"]) == target_cls_compact]
             all_tasks = conn.execute(
                 "SELECT id, title, subject, class_name, due_date FROM assignments ORDER BY due_date ASC, id DESC"
             ).fetchall()
+            # Prefer graded submissions first, then latest submission
             subs = conn.execute(
-                "SELECT id, assignment_id, student_name, student_nis, student_class, score, is_late, submitted_at FROM submissions WHERE student_class = ? ORDER BY id DESC",
-                (class_name,),
+                """
+                SELECT id, assignment_id, student_name, student_nis, student_class, score, is_late, submitted_at
+                FROM submissions
+                ORDER BY (score IS NOT NULL) DESC, id DESC
+                """
             ).fetchall()
 
-        relevant_tasks = [dict(t) for t in all_tasks if self.task_applies_to_class(t["class_name"], class_name)]
+        sub_dicts = [dict(s) for s in subs]
+        for sd in sub_dicts:
+            sd["_cls"] = compact_class_key(sd["student_class"])
+            sd["_nis"] = normalize_nis_key(sd["student_nis"])
+            sd["_name"] = normalize_name_key(sd["student_name"])
 
-        # Index submissions by (assignment_id, nis) and (assignment_id, lower_name)
-        by_nis: dict[tuple[int, str], dict] = {}
-        by_name: dict[tuple[int, str], dict] = {}
-        for s in subs:
-            sd = dict(s)
-            nis_key = (sd["assignment_id"], (sd["student_nis"] or "").strip().lower())
-            name_key = (sd["assignment_id"], (sd["student_name"] or "").strip().lower())
-            if nis_key[1] and nis_key not in by_nis:
-                by_nis[nis_key] = sd
-            if name_key[1] and name_key not in by_name:
-                by_name[name_key] = sd
+        by_cls_nis: dict[tuple[int, str, str], dict] = {}
+        by_global_nis: dict[tuple[int, str], dict] = {}
+        by_cls_name: dict[tuple[int, str, str], dict] = {}
+        subs_in_class_by_task: dict[int, list[dict]] = {}
+
+        for sd in sub_dicts:
+            aid = sd["assignment_id"]
+            if sd["_nis"]:
+                k_cn = (aid, sd["_cls"], sd["_nis"])
+                if k_cn not in by_cls_nis:
+                    by_cls_nis[k_cn] = sd
+                if len(sd["_nis"]) >= 3 and (aid, sd["_nis"]) not in by_global_nis:
+                    by_global_nis[(aid, sd["_nis"])] = sd
+            if sd["_name"]:
+                k_cname = (aid, sd["_cls"], sd["_name"])
+                if k_cname not in by_cls_name:
+                    by_cls_name[k_cname] = sd
+            if sd["_cls"] == target_cls_compact:
+                subs_in_class_by_task.setdefault(aid, []).append(sd)
+
+        task_map = {t["id"]: dict(t) for t in all_tasks}
+        relevant_task_ids: set[int] = {
+            t["id"] for t in all_tasks if self.task_applies_to_class(t["class_name"], class_name)
+        }
+        # Always include tasks that already have submissions from this class
+        relevant_task_ids.update(aid for aid in subs_in_class_by_task.keys() if aid in task_map)
+
+        matched_sub_ids: set[int] = set()
+        # First pass: exact normalized NIS or Name matches
+        exact_matches: dict[tuple[int, int], dict] = {}
+        for st in stu_rows:
+            s_nis = normalize_nis_key(st["nis"])
+            s_name = normalize_name_key(st["name"])
+            for aid in relevant_task_ids:
+                matched = by_cls_nis.get((aid, target_cls_compact, s_nis)) if s_nis else None
+                if not matched and s_nis and len(s_nis) >= 3:
+                    matched = by_global_nis.get((aid, s_nis))
+                if not matched and s_name:
+                    matched = by_cls_name.get((aid, target_cls_compact, s_name))
+                if matched:
+                    exact_matches[(st["id"], aid)] = matched
+                    matched_sub_ids.add(matched["id"])
+
+        # Second pass: fuzzy/partial name matching for remaining unmatched submissions in the same class
+        for st in stu_rows:
+            s_name = normalize_name_key(st["name"])
+            if not s_name:
+                continue
+            for aid in relevant_task_ids:
+                if (st["id"], aid) in exact_matches:
+                    continue
+                best_sub = None
+                best_score = 0.0
+                for cand in subs_in_class_by_task.get(aid, []):
+                    if cand["id"] in matched_sub_ids:
+                        continue
+                    sim = names_fuzzy_match(s_name, cand["_name"])
+                    if sim >= 0.78 and sim > best_score:
+                        best_score = sim
+                        best_sub = cand
+                if best_sub:
+                    exact_matches[(st["id"], aid)] = best_sub
+                    matched_sub_ids.add(best_sub["id"])
+
+        relevant_tasks = [dict(t) for t in all_tasks if t["id"] in relevant_task_ids]
 
         students_out = []
         for st in stu_rows:
-            s_nis = (st["nis"] or "").strip().lower()
-            s_name = (st["name"] or "").strip().lower()
             task_statuses = []
             for t in relevant_tasks:
-                matched_sub = by_nis.get((t["id"], s_nis)) if s_nis else None
-                if not matched_sub:
-                    matched_sub = by_name.get((t["id"], s_name))
+                matched_sub = exact_matches.get((st["id"], t["id"]))
                 task_statuses.append({
                     "assignment_id": t["id"],
                     "submitted": matched_sub is not None,
@@ -1477,14 +1709,35 @@ class BengkelHandler(BaseHTTPRequestHandler):
                 entry["nis"] = st["nis"]
             students_out.append(entry)
 
-        self.send_json(200, {"students": students_out, "assignments": relevant_tasks})
+        unmatched_out = []
+        if is_admin:
+            for aid, cands in subs_in_class_by_task.items():
+                t_info = task_map.get(aid, {})
+                for cand in cands:
+                    if cand["id"] not in matched_sub_ids:
+                        unmatched_out.append({
+                            "submission_id": cand["id"],
+                            "assignment_title": t_info.get("title", ""),
+                            "student_name": cand["student_name"],
+                            "student_nis": cand["student_nis"],
+                            "score": cand["score"],
+                        })
+
+        self.send_json(
+            200,
+            {
+                "students": students_out,
+                "assignments": relevant_tasks,
+                "unmatched_submissions": unmatched_out,
+            },
+        )
 
     def handle_create_student(self) -> None:
         data = self.parse_json_body()
         absent_no = int(data.get("absent_no") or 1)
         nis = (data.get("nis") or "").strip()
-        name = (data.get("name") or "").strip()
-        class_name = (data.get("class_name") or "").strip()
+        name = re.sub(r"\s+", " ", (data.get("name") or "").strip())
+        class_name = normalize_class_label(data.get("class_name") or "")
         if not name or not class_name:
             raise ValueError("Nama siswa dan kelas wajib diisi.")
         with get_db() as conn:
@@ -1538,9 +1791,11 @@ class BengkelHandler(BaseHTTPRequestHandler):
                     absent_no = int(float(cells[0])) if cells[0] else (imported + 1)
                 except ValueError:
                     absent_no = imported + 1
-                nis = cells[1] if len(cells) > 1 else ""
-                name = cells[2] if len(cells) > 2 else ""
-                class_name = cells[3] if len(cells) > 3 else ""
+                nis = (cells[1] if len(cells) > 1 else "").strip()
+                if nis.endswith(".0"):
+                    nis = nis[:-2]
+                name = re.sub(r"\s+", " ", (cells[2] if len(cells) > 2 else "").strip())
+                class_name = normalize_class_label(cells[3] if len(cells) > 3 else "")
                 if not name or not class_name:
                     continue
                 existing = None
@@ -1612,8 +1867,11 @@ class BengkelHandler(BaseHTTPRequestHandler):
             return self.send_json(401, {"error": "Login Admin diperlukan untuk melihat seluruh pengumpulan tugas."})
 
         sql = """
-            SELECT s.*, a.title AS assignment_title, a.subject AS assignment_subject,
-                   a.due_date AS assignment_due_date, a.task_type, a.grading_mode, a.questions_json
+            SELECT s.id, s.assignment_id, s.student_name, s.student_nis, s.student_class,
+                   s.submission_type, s.file_path, s.file_name, s.gdrive_url, s.gform_confirmed,
+                   s.notes, s.submitted_at, s.is_late, s.score, s.feedback, s.grading_status,
+                   a.title AS assignment_title, a.subject AS assignment_subject,
+                   a.due_date AS assignment_due_date, a.task_type, a.grading_mode
             FROM submissions s
             JOIN assignments a ON a.id = s.assignment_id
             WHERE 1=1
@@ -1623,7 +1881,7 @@ class BengkelHandler(BaseHTTPRequestHandler):
             sql += " AND s.assignment_id = ?"
             params.append(int(assignment_id))
         if admin and class_name:
-            sql += " AND s.student_class = ?"
+            sql += " AND UPPER(TRIM(s.student_class)) = UPPER(TRIM(?))"
             params.append(class_name)
         if not admin and lookup:
             sql += " AND (s.student_nis = ? OR LOWER(s.student_name) LIKE LOWER(?))"
@@ -1632,6 +1890,36 @@ class BengkelHandler(BaseHTTPRequestHandler):
         with get_db() as conn:
             rows = conn.execute(sql, params).fetchall()
         self.send_json(200, [dict(r) for r in rows])
+
+    def handle_get_submission_detail(self, sub_id: int, query: dict) -> None:
+        admin = self.get_current_admin()
+        lookup = (query.get("nis", [""])[0] or query.get("q", [""])[0] or "").strip()
+        with get_db() as conn:
+            row = conn.execute(
+                """
+                SELECT s.*, a.title AS assignment_title, a.subject AS assignment_subject,
+                       a.due_date AS assignment_due_date, a.task_type, a.grading_mode, a.questions_json
+                FROM submissions s
+                JOIN assignments a ON a.id = s.assignment_id
+                WHERE s.id = ?
+                """,
+                (sub_id,),
+            ).fetchone()
+        if not row:
+            return self.send_json(404, {"error": "Data pengumpulan tidak ditemukan."})
+        item = dict(row)
+        if not admin:
+            matches = bool(
+                lookup
+                and (
+                    item["student_nis"].strip().lower() == lookup.lower()
+                    or lookup.lower() in item["student_name"].strip().lower()
+                )
+            )
+            if not matches:
+                return self.send_json(401, {"error": "Akses detail penilaian memerlukan Login Admin atau pencarian Nama/NIS yang sesuai."})
+            # Strip answer keys for non-admin detail view if needed? Wait: feedback/grading_detail already shows explanation after grading
+        self.send_json(200, item)
 
     def get_gemini_api_key(self, conn: sqlite3.Connection) -> str:
         env_key = (os.environ.get("GEMINI_API_KEY") or "").strip()
@@ -1841,9 +2129,9 @@ class BengkelHandler(BaseHTTPRequestHandler):
     def handle_create_submission(self) -> None:
         fields, files = self.parse_multipart()
         assignment_id = int(fields.get("assignment_id") or 0)
-        student_name = (fields.get("student_name") or "").strip()
+        student_name = re.sub(r"\s+", " ", (fields.get("student_name") or "").strip())
         student_nis = (fields.get("student_nis") or "").strip()
-        student_class = (fields.get("student_class") or "").strip()
+        student_class = normalize_class_label(fields.get("student_class") or "")
         gdrive_url = (fields.get("gdrive_url") or "").strip()
         gform_confirmed = 1 if fields.get("gform_confirmed") in ("1", "true", "on", "True") else 0
         notes = (fields.get("notes") or "").strip()
@@ -2399,15 +2687,16 @@ class BengkelHandler(BaseHTTPRequestHandler):
     def handle_list_sidang(self, query: dict) -> None:
         is_admin = self.get_current_admin() is not None
         lookup = (query.get("q", [""])[0] or "").strip().lower()
+        cols = (
+            "id, student_name, student_nis, student_class, title, pdf_path, pdf_name, "
+            "ai_score, plagiarism_score, ai_notes, plagiarism_notes, status, "
+            "appeal_screenshot_path, appeal_screenshot_name, appeal_notes, "
+            "admin_decision_notes, created_at, reviewed_at"
+        )
         with get_db() as conn:
-            if is_admin:
-                rows = conn.execute(
-                    "SELECT * FROM sidang_submissions ORDER BY id DESC"
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    "SELECT id, student_name, student_nis, student_class, title, pdf_path, pdf_name, ai_score, plagiarism_score, ai_notes, plagiarism_notes, status, appeal_screenshot_path, appeal_notes, admin_decision_notes, created_at, reviewed_at FROM sidang_submissions ORDER BY id DESC"
-                ).fetchall()
+            rows = conn.execute(
+                f"SELECT {cols} FROM sidang_submissions ORDER BY id DESC"
+            ).fetchall()
 
         items = [dict(r) for r in rows]
         if not is_admin:
@@ -2420,19 +2709,16 @@ class BengkelHandler(BaseHTTPRequestHandler):
                     if not matches_lookup:
                         # Hide NIS in general public table
                         it.pop("student_nis", None)
-                    it.pop("extracted_text", None)
                     visible.append(it)
             return self.send_json(200, visible)
 
-        for it in items:
-            it.pop("extracted_text", None)
         self.send_json(200, items)
 
     def handle_sidang_upload(self) -> None:
         fields, files = self.parse_multipart()
-        student_name = (fields.get("student_name") or "").strip()
+        student_name = re.sub(r"\s+", " ", (fields.get("student_name") or "").strip())
         student_nis = (fields.get("student_nis") or "").strip()
-        student_class = (fields.get("student_class") or "").strip()
+        student_class = normalize_class_label(fields.get("student_class") or "")
         title = (fields.get("title") or "").strip()
         file_info = files.get("file")
 
@@ -2498,9 +2784,9 @@ class BengkelHandler(BaseHTTPRequestHandler):
 
     def handle_sidang_appeal(self) -> None:
         fields, files = self.parse_multipart()
-        student_name = (fields.get("student_name") or "").strip()
+        student_name = re.sub(r"\s+", " ", (fields.get("student_name") or "").strip())
         student_nis = (fields.get("student_nis") or "").strip()
-        student_class = (fields.get("student_class") or "").strip()
+        student_class = normalize_class_label(fields.get("student_class") or "")
         title = (fields.get("title") or "").strip()
         appeal_notes = (fields.get("appeal_notes") or "").strip()
         ai_score = int(fields.get("ai_score") or 0)
