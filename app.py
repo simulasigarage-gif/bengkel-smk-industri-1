@@ -1647,6 +1647,9 @@ class BengkelHandler(BaseHTTPRequestHandler):
         }
         # Always include tasks that already have submissions from this class
         relevant_task_ids.update(aid for aid in subs_in_class_by_task.keys() if aid in task_map)
+        # Cocokkan terhadap SEMUA tugas: siswa bisa saja mengumpulkan tugas yang
+        # kelasnya tidak persis sama dengan kelasnya di daftar absen.
+        match_task_ids: set[int] = set(task_map)
 
         matched_sub_ids: set[int] = set()
         # First pass: exact normalized NIS or Name matches
@@ -1654,7 +1657,7 @@ class BengkelHandler(BaseHTTPRequestHandler):
         for st in stu_rows:
             s_nis = normalize_nis_key(st["nis"])
             s_name = normalize_name_key(st["name"])
-            for aid in relevant_task_ids:
+            for aid in match_task_ids:
                 matched = by_cls_nis.get((aid, target_cls_compact, s_nis)) if s_nis else None
                 if not matched and s_nis and len(s_nis) >= 3:
                     matched = by_global_nis.get((aid, s_nis))
@@ -1669,7 +1672,7 @@ class BengkelHandler(BaseHTTPRequestHandler):
             s_name = normalize_name_key(st["name"])
             if not s_name:
                 continue
-            for aid in relevant_task_ids:
+            for aid in match_task_ids:
                 if (st["id"], aid) in exact_matches:
                     continue
                 best_sub = None
@@ -1685,7 +1688,59 @@ class BengkelHandler(BaseHTTPRequestHandler):
                     exact_matches[(st["id"], aid)] = best_sub
                     matched_sub_ids.add(best_sub["id"])
 
+        # Third pass: selamatkan pengumpulan yang terkirim ke kelas yang salah
+        # (misal siswa XI TBSM 1 memilih "X TBSM 1" saat mengumpulkan tugas).
+        # Dicocokkan lewat NIS yang unik di seluruh sekolah, lalu nama yang unik.
+        roster_nis_count: dict[str, int] = {}
+        roster_name_count: dict[str, int] = {}
+        for st in all_stu_rows:
+            n_key = normalize_nis_key(st["nis"])
+            if n_key:
+                roster_nis_count[n_key] = roster_nis_count.get(n_key, 0) + 1
+            nm_key = normalize_name_key(st["name"])
+            if nm_key:
+                roster_name_count[nm_key] = roster_name_count.get(nm_key, 0) + 1
+
+        subs_by_task: dict[int, list[dict]] = {}
+        for sd in sub_dicts:
+            subs_by_task.setdefault(sd["assignment_id"], []).append(sd)
+
+        for st in stu_rows:
+            s_nis = normalize_nis_key(st["nis"])
+            s_name = normalize_name_key(st["name"])
+            for aid in match_task_ids:
+                if (st["id"], aid) in exact_matches:
+                    continue
+                candidates = [c for c in subs_by_task.get(aid, []) if c["id"] not in matched_sub_ids]
+                if not candidates:
+                    continue
+                chosen = None
+                if s_nis and roster_nis_count.get(s_nis) == 1:
+                    chosen = next((c for c in candidates if c["_nis"] == s_nis), None)
+                if not chosen and s_name and roster_name_count.get(s_name) == 1:
+                    chosen = next((c for c in candidates if c["_name"] == s_name), None)
+                if not chosen and s_name:
+                    best_score = 0.0
+                    for cand in candidates:
+                        # Kelas sama sudah ditangani pass kedua, jadi fokus lintas kelas.
+                        if cand["_cls"] == target_cls_compact:
+                            continue
+                        sim = names_fuzzy_match(s_name, cand["_name"])
+                        if sim >= 0.92 and sim > best_score:
+                            best_score = sim
+                            chosen = cand
+                if chosen:
+                    exact_matches[(st["id"], aid)] = chosen
+                    matched_sub_ids.add(chosen["id"])
+
+        # Tugas yang punya pengumpulan cocok tetap ditampilkan walau kelas tugasnya
+        # tidak persis sama dengan kelas siswa.
+        relevant_task_ids.update(aid for (_, aid) in exact_matches.keys() if aid in task_map)
+
         relevant_tasks = [dict(t) for t in all_tasks if t["id"] in relevant_task_ids]
+        task_applies = {
+            t["id"]: self.task_applies_to_class(t["class_name"], class_name) for t in relevant_tasks
+        }
 
         students_out = []
         for st in stu_rows:
@@ -1697,6 +1752,7 @@ class BengkelHandler(BaseHTTPRequestHandler):
                     "submitted": matched_sub is not None,
                     "score": matched_sub["score"] if matched_sub else None,
                     "is_late": bool(matched_sub["is_late"]) if matched_sub else False,
+                    "applies": task_applies.get(t["id"], True),
                 })
             entry = {
                 "absent_no": st["absent_no"],
