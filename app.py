@@ -65,9 +65,12 @@ def ensure_dirs() -> None:
 
 
 def get_db() -> sqlite3.Connection:
-    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+    conn = sqlite3.connect(DB_PATH, timeout=30.0, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA synchronous = NORMAL")
+    conn.execute("PRAGMA busy_timeout = 30000")
     return conn
 
 
@@ -255,6 +258,11 @@ def init_db() -> None:
                 created_at TEXT NOT NULL,
                 reviewed_at TEXT
             );
+            CREATE INDEX IF NOT EXISTS idx_submissions_assignment ON submissions(assignment_id);
+            CREATE INDEX IF NOT EXISTS idx_submissions_class ON submissions(student_class);
+            CREATE INDEX IF NOT EXISTS idx_submissions_nis ON submissions(student_nis);
+            CREATE INDEX IF NOT EXISTS idx_students_class ON students(class_name);
+            CREATE INDEX IF NOT EXISTS idx_sidang_status ON sidang_submissions(status);
             """
         )
 
@@ -709,6 +717,10 @@ class BengkelHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", f"{mime}; charset=utf-8")
         else:
             self.send_header("Content-Type", mime)
+        if mime.startswith("image/"):
+            self.send_header("Cache-Control", "public, max-age=3600")
+        elif mime in ("text/css", "application/javascript", "text/javascript"):
+            self.send_header("Cache-Control", "public, max-age=120")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
