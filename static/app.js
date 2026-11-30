@@ -673,10 +673,14 @@ async function loadAssignments() {
           ? `Pilihan Ganda (${(a.questions || []).length} Soal)`
           : a.task_type === "essay"
           ? `Essay (${(a.questions || []).length} Soal)`
+          : a.task_type === "notes"
+          ? "Upload Catatan (Foto)"
           : "Upload / GDrive / GForm";
       const gradeLabel = a.grading_mode === "auto" ? "Koreksi Otomatis" : "Koreksi Manual";
       const actionText = dl.closed
         ? "Pengumpulan Ditutup"
+        : a.task_type === "notes"
+        ? "Upload Foto Catatan"
         : a.task_type === "upload"
         ? "Kumpulkan Tugas"
         : "Kerjakan & Kirim";
@@ -727,7 +731,24 @@ function downloadQuestionTemplate(fmt) {
 function onTaskTypeChange() {
   const type = document.getElementById("taskType").value;
   const sec = document.getElementById("questionBuilderSection");
-  sec.classList.toggle("hidden", type === "upload");
+  const isQuestionType = type === "mcq" || type === "essay";
+  sec.classList.toggle("hidden", !isQuestionType);
+
+  const descLabel = document.getElementById("taskDescLabel");
+  const descInput = document.getElementById("taskDesc");
+  if (descLabel && descInput) {
+    if (type === "notes") {
+      descLabel.textContent = "Materi yang Harus Dicatat Siswa *";
+      descInput.placeholder = "Contoh: Catat materi Sistem Rem Tromol & Cakram hal. 12-18 pada buku catatan...";
+      descInput.required = true;
+      document.getElementById("taskGradingMode").value = "manual";
+    } else {
+      descLabel.textContent = "Instruksi / Deskripsi Tugas";
+      descInput.placeholder = "Jelaskan langkah pengerjaan soal...";
+      descInput.required = false;
+    }
+  }
+
   document.getElementById("questionBuilderTitle").textContent =
     type === "mcq" ? "Daftar Soal Pilihan Ganda (Maks. 40)" : "Daftar Soal Essay & Kunci Jawaban (Maks. 10)";
   const maxQ = getMaxQuestions();
@@ -739,7 +760,7 @@ function onTaskTypeChange() {
   if (hint) {
     hint.textContent = type === "essay" ? "Maksimal 10 butir soal Essay" : "Maksimal 40 butir soal Pilihan Ganda";
   }
-  if (type !== "upload" && builderQuestions.length === 0) {
+  if (isQuestionType && builderQuestions.length === 0) {
     addQuestionRow();
   } else {
     if (builderQuestions.length > maxQ) {
@@ -1013,7 +1034,7 @@ async function submitAssignment(e) {
   const id = document.getElementById("taskId").value;
   const taskType = document.getElementById("taskType").value;
   const gradingMode = document.getElementById("taskGradingMode").value;
-  const questions = taskType === "upload" ? [] : collectQuestionsFromBuilder();
+  const questions = (taskType === "mcq" || taskType === "essay") ? collectQuestionsFromBuilder() : [];
   try {
     if (id) {
       await api(`/api/assignments/${id}`, {
@@ -1135,6 +1156,21 @@ function openSubmissionModal(assignmentId) {
     qCont.classList.add("hidden");
     qCont.innerHTML = "";
     uploadBox.classList.remove("hidden");
+    const fileLabel = document.getElementById("subFileLabel");
+    const fileInput = document.getElementById("subFile");
+    const gformRow = document.getElementById("subGformRow");
+    if (task.task_type === "notes") {
+      document.getElementById("subTaskBanner").innerHTML += task.description
+        ? `<div style="margin-top:6px;padding-top:6px;border-top:1px solid #bfdbfe"><strong>Materi yang Dicatat:</strong> ${escapeHtml(task.description)}</div>`
+        : "";
+      if (fileLabel) fileLabel.textContent = "Upload Foto Catatan (JPG / PNG / Kamera HP) *";
+      if (fileInput) fileInput.setAttribute("accept", "image/*");
+      if (gformRow) gformRow.classList.add("hidden");
+    } else {
+      if (fileLabel) fileLabel.textContent = "Upload File Hasil Tugas (PDF, Word, Foto, ZIP)";
+      if (fileInput) fileInput.removeAttribute("accept");
+      if (gformRow) gformRow.classList.remove("hidden");
+    }
   }
 
   openModal("submissionModal");
@@ -1176,6 +1212,28 @@ async function submitStudentTask(e) {
   }
 
   try {
+    // If Google Drive Web App is configured and student attached a file, upload directly to Teacher's Google Drive!
+    if (file) {
+      try {
+        const gdriveCfg = await api("/api/settings/gdrive");
+        if (gdriveCfg.enabled && gdriveCfg.webapp_url) {
+          if (submitBtn) submitBtn.textContent = "Mengunggah ke Google Drive...";
+          const gUrl = await uploadFileToTeacherGdrive(
+            gdriveCfg.webapp_url,
+            file,
+            document.getElementById("subStudentName").value,
+            document.getElementById("subStudentClass").value
+          );
+          if (gUrl) {
+            fd.set("gdrive_url", gUrl);
+            fd.delete("file");
+          }
+        }
+      } catch {
+        // Fallback to normal server upload if GDrive script fails
+      }
+    }
+
     const res = await api("/api/submissions", { method: "POST", body: fd, staggerQueue: true });
     if (res.score !== null && res.score !== undefined) {
       showToast(`Tugas terkirim! Nilai otomatis Anda: ${res.score}`);
@@ -1733,6 +1791,54 @@ function downloadGradeJpg() {
   link.download = `Detail_Nilai_${safeName}_${sub.student_nis || ""}.jpg`;
   link.href = canvas.toDataURL("image/jpeg", 0.92);
   link.click();
+}
+
+async function uploadFileToTeacherGdrive(webappUrl, file, studentName, studentClass) {
+  const b64 = await new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || "").split(",")[1] || "");
+    reader.onerror = reject;
+    reader.readAsDataURL(file);
+  });
+  const res = await fetch(webappUrl, {
+    method: "POST",
+    headers: { "Content-Type": "text/plain;charset=utf-8" },
+    body: JSON.stringify({
+      filename: file.name,
+      mimeType: file.type || "application/octet-stream",
+      data: b64,
+      studentName,
+      studentClass,
+    }),
+  });
+  const data = await res.json().catch(() => ({}));
+  return data.url || "";
+}
+
+async function openGdriveSettingModal() {
+  try {
+    const res = await api("/api/settings/gdrive");
+    document.getElementById("gdriveStatusLabel").textContent = res.enabled ? "Aktif (Otomatis ke Google Drive)" : "Belum diatur (simpan di server)";
+    document.getElementById("gdriveWebappUrl").value = res.webapp_url || "";
+    openModal("gdriveSettingModal");
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
+async function submitGdriveSetting(e) {
+  e.preventDefault();
+  try {
+    await api("/api/settings/gdrive", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ webapp_url: document.getElementById("gdriveWebappUrl").value }),
+    });
+    showToast("Pengaturan Upload Google Drive disimpan.");
+    closeModal("gdriveSettingModal");
+  } catch (err) {
+    showToast(err.message, true);
+  }
 }
 
 // --- AI SETTING ---
