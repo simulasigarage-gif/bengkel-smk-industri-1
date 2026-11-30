@@ -4,14 +4,14 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>SMK INDUSTRI NASIONAL 1 — Sistem Informasi &amp; Manajemen Pembelajaran TBSM</title>
-  <link rel="stylesheet" href="/static/styles.css" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261130" />
 </head>
 <body>
   <header class="topbar">
     <div class="container topbar-inner">
       <div class="brand">
         <div id="brandLogoBox" class="brand-badge" style="background:transparent;padding:0;width:auto;height:auto">
-          <img src="/static/logo.png" alt="Logo TbsmPride" style="height:76px;width:auto;max-width:170px;object-fit:contain;filter:drop-shadow(0 0 3px rgba(255,255,255,0.7))" />
+          <img src="/static/logo.png?v=20261130" alt="Logo TbsmPride" width="126" height="76" decoding="async" style="height:76px;width:auto;max-width:170px;object-fit:contain;filter:drop-shadow(0 0 3px rgba(255,255,255,0.7))" />
         </div>
         <div>
           <h1>SMK INDUSTRI NASIONAL 1</h1>
@@ -115,7 +115,10 @@
           <option value="XII TBSM 1">XII TBSM 1</option>
           <option value="XII TBSM 2">XII TBSM 2</option>
         </select>
+        <button type="button" class="btn btn-outline" onclick="loadStudents()">Muat Ulang Rekap</button>
       </div>
+
+      <div id="studentsUnmatchedBanner" class="banner-info hidden" style="background:#fef3c7;border-color:#fcd34d;color:#92400e"></div>
 
       <div id="studentsPrintArea">
         <div id="studentsPrintHeader" class="print-only-header" style="margin-bottom:12px">
@@ -236,7 +239,7 @@
         <div class="card-header" style="flex-wrap:wrap">
           <h3>Daftar Siswa Lolos Upload Materi Sidang Komprehensif</h3>
           <div class="nis-search" style="max-width:360px">
-            <input type="text" id="sidangSearchInput" placeholder="Cari Nama / NIS untuk cek status sanggahan..." oninput="loadSidangList()" />
+            <input type="text" id="sidangSearchInput" placeholder="Cari Nama / NIS untuk cek status sanggahan..." oninput="debouncedSearch('sidang', loadSidangList)" />
           </div>
         </div>
         <div class="table-wrap">
@@ -279,7 +282,7 @@
 
       <div id="sub-inv-items" class="subtab-panel active">
         <div class="toolbar">
-          <input type="search" id="invSearch" placeholder="Cari nama barang atau lokasi..." oninput="loadInventory()" />
+          <input type="search" id="invSearch" placeholder="Cari nama barang atau lokasi..." oninput="debouncedSearch('inv', loadInventory)" />
           <select id="invCategoryFilter" onchange="loadInventory()">
             <option value="">Semua Kategori</option>
             <option value="Alat Tangan">Alat Tangan</option>
@@ -393,7 +396,7 @@
       </div>
 
       <div class="toolbar">
-        <input type="search" id="docSearch" placeholder="Cari judul atau deskripsi dokumen..." oninput="loadDocuments()" />
+        <input type="search" id="docSearch" placeholder="Cari judul atau deskripsi dokumen..." oninput="debouncedSearch('doc', loadDocuments)" />
         <select id="docCategoryFilter" onchange="loadDocuments()">
           <option value="">Semua Kategori</option>
           <option value="Bahan Ajar">Bahan Ajar</option>
@@ -419,7 +422,7 @@
       </div>
 
       <div class="toolbar">
-        <input type="search" id="materialSearch" placeholder="Cari judul atau deskripsi materi belajar..." oninput="loadMaterials()" />
+        <input type="search" id="materialSearch" placeholder="Cari judul atau deskripsi materi belajar..." oninput="debouncedSearch('mat', loadMaterials)" />
       </div>
 
       <div id="materialsGrid" class="cards-grid"></div>
@@ -823,7 +826,8 @@
         <div class="form-row">
           <div class="form-group">
             <label>Nama Lengkap Siswa *</label>
-            <input type="text" id="subStudentName" required placeholder="Nama lengkap" />
+            <input type="text" id="subStudentName" list="subStudentNameList" required placeholder="Nama lengkap sesuai absen" autocomplete="off" />
+            <datalist id="subStudentNameList"></datalist>
           </div>
           <div class="form-group">
             <label>NIS *</label>
@@ -831,7 +835,7 @@
           </div>
           <div class="form-group">
             <label>Kelas *</label>
-            <select id="subStudentClass" required>
+            <select id="subStudentClass" onchange="onSubClassChange()" required>
               <option value="">-- Pilih Kelas --</option>
               <option value="X TBSM 1">X TBSM 1</option>
               <option value="X TBSM 2">X TBSM 2</option>
@@ -1056,6 +1060,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js"></script>
+  <script src="/static/app.js?v=20261130" defer></script>
 </body>
 </html>

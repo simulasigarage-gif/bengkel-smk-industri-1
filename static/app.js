@@ -1,10 +1,60 @@
 const state = {
   isAdmin: false,
   admin: null,
+  activeTab: "dashboard",
   inventory: [],
   assignments: [],
   submissions: [],
+  submissionDetails: {},
+  classRosterCache: {},
+  gdriveCfg: null,
 };
+
+const _debounceTimers = {};
+function debouncedSearch(key, fn, delay = 250) {
+  clearTimeout(_debounceTimers[key]);
+  _debounceTimers[key] = setTimeout(() => fn(), delay);
+}
+
+async function compressImageFile(file, maxDim = 1280, quality = 0.78) {
+  if (!file || !file.type || !file.type.startsWith("image/") || file.type === "image/svg+xml") {
+    return file;
+  }
+  if (file.size <= 180 * 1024) {
+    return file;
+  }
+  try {
+    const imgUrl = URL.createObjectURL(file);
+    const img = await new Promise((resolve, reject) => {
+      const i = new Image();
+      i.onload = () => resolve(i);
+      i.onerror = reject;
+      i.src = imgUrl;
+    });
+    URL.revokeObjectURL(imgUrl);
+
+    let { width, height } = img;
+    if (width > maxDim || height > maxDim) {
+      const ratio = Math.min(maxDim / width, maxDim / height);
+      width = Math.max(1, Math.round(width * ratio));
+      height = Math.max(1, Math.round(height * ratio));
+    }
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext("2d");
+    ctx.drawImage(img, 0, 0, width, height);
+
+    const outMime = file.type === "image/png" && maxDim <= 400 ? "image/png" : "image/jpeg";
+    const blob = await new Promise((resolve) => canvas.toBlob(resolve, outMime, quality));
+    if (!blob || blob.size >= file.size) return file;
+    const baseName = (file.name || "foto").replace(/\.[^.]+$/, "");
+    const ext = outMime === "image/png" ? "png" : "jpg";
+    return new File([blob], `${baseName}.${ext}`, { type: outMime });
+  } catch {
+    return file;
+  }
+}
 
 function escapeHtml(str) {
   return String(str ?? "")
@@ -31,8 +81,8 @@ function sleepMs(ms) {
 async function api(url, options = {}) {
   const { staggerQueue = false, ...fetchOpts } = options;
   if (staggerQueue) {
-    // Spread simultaneous classroom submissions (e.g. 60 students) across a 0.3s - 2.4s window
-    const jitterMs = 300 + Math.floor(Math.random() * 2100);
+    // Spread simultaneous classroom submissions across a short jitter window
+    const jitterMs = 150 + Math.floor(Math.random() * 1100);
     await sleepMs(jitterMs);
   }
 
@@ -152,6 +202,7 @@ async function checkAuth() {
 }
 
 function switchTab(tabName) {
+  state.activeTab = tabName;
   document.querySelectorAll(".nav-tab").forEach((b) => {
     b.classList.toggle("active", b.dataset.tab === tabName);
   });
@@ -162,15 +213,21 @@ function switchTab(tabName) {
   if (tabName === "students") loadStudents();
   if (tabName === "sidang") loadSidangList();
   if (tabName === "inventory") {
-    loadInventory();
-    loadLoans();
-    loadStockOpnames();
+    const activeSub = document.querySelector("#tab-inventory .subtab.active")?.dataset.subtab || "inv-items";
+    if (activeSub === "inv-loans") loadLoans();
+    else if (activeSub === "inv-opname") loadStockOpnames();
+    else loadInventory();
   }
   if (tabName === "documents") loadDocuments();
   if (tabName === "materials") loadMaterials();
   if (tabName === "assignments") {
-    loadAssignments();
-    loadSubmissions();
+    const activeSub = document.querySelector("#tab-assignments .subtab.active")?.dataset.subtab || "task-list";
+    if (activeSub === "task-subs") {
+      if (!state.assignments.length) loadAssignments();
+      loadSubmissions();
+    } else {
+      loadAssignments();
+    }
   }
 }
 
@@ -180,33 +237,49 @@ function switchSubtab(section, targetId, btn) {
   btn.classList.add("active");
   root.querySelectorAll(".subtab-panel").forEach((p) => p.classList.remove("active"));
   document.getElementById(`sub-${targetId}`).classList.add("active");
+
+  if (targetId === "inv-items") loadInventory();
+  else if (targetId === "inv-loans") loadLoans();
+  else if (targetId === "inv-opname") loadStockOpnames();
+  else if (targetId === "task-list") loadAssignments();
+  else if (targetId === "task-subs") {
+    if (!state.assignments.length) loadAssignments();
+    loadSubmissions();
+  }
+}
+
+function applyBrandingLogo(logoUrl) {
+  const box = document.getElementById("brandLogoBox");
+  if (!box) return;
+  const logoSrc = logoUrl || "/static/logo.png?v=20261130";
+  const currentImg = box.querySelector("img");
+  if (currentImg && currentImg.getAttribute("src") === logoSrc) return;
+  box.style.background = "transparent";
+  box.style.padding = "0";
+  box.style.width = "auto";
+  box.style.height = "auto";
+  box.innerHTML = `<img src="${escapeHtml(logoSrc)}" alt="Logo TbsmPride" width="126" height="76" decoding="async" style="height:76px;width:auto;max-width:170px;object-fit:contain;filter:drop-shadow(0 0 3px rgba(255,255,255,0.7))" />`;
 }
 
 async function loadBranding() {
   try {
     const res = await api("/api/branding");
-    const box = document.getElementById("brandLogoBox");
-    if (!box) return;
-    const logoSrc = res.logo_url || "/static/logo.png";
-    box.style.background = "transparent";
-    box.style.padding = "0";
-    box.style.width = "auto";
-    box.style.height = "auto";
-    box.innerHTML = `<img src="${escapeHtml(logoSrc)}" alt="Logo TbsmPride" style="height:76px;width:auto;max-width:170px;object-fit:contain;filter:drop-shadow(0 0 3px rgba(255,255,255,0.7))" />`;
+    applyBrandingLogo(res.logo_url);
   } catch {
     // ignore
   }
 }
 
 async function uploadSchoolLogo(e) {
-  const file = e.target.files[0];
-  if (!file) return;
+  const rawFile = e.target.files[0];
+  if (!rawFile) return;
+  const file = await compressImageFile(rawFile, 360, 0.85);
   const fd = new FormData();
   fd.append("logo", file);
   try {
-    await api("/api/branding/logo", { method: "POST", body: fd });
+    const res = await api("/api/branding/logo", { method: "POST", body: fd });
     showToast("Logo sekolah berhasil diperbarui!");
-    loadBranding();
+    applyBrandingLogo(res.logo_url);
   } catch (err) {
     showToast(err.message, true);
   } finally {
@@ -215,8 +288,7 @@ async function uploadSchoolLogo(e) {
 }
 
 // --- DASHBOARD & INFO PENTING ---
-async function loadAnnouncements() {
-  const rows = await api("/api/announcements");
+function renderAnnouncementsList(rows) {
   state.announcements = rows;
   const container = document.getElementById("announcementsList");
   if (!rows.length) {
@@ -229,9 +301,9 @@ async function loadAnnouncements() {
         a.priority === "Penting" ? "badge-red" : a.priority === "Peringatan" ? "badge-amber" : "badge-blue";
       let mediaHtml = "";
       if (a.media_path && a.media_type === "image") {
-        mediaHtml = `<div style="margin-top:8px"><img src="${escapeHtml(a.media_path)}" alt="${escapeHtml(a.title)}" style="max-width:100%;max-height:320px;border-radius:8px;border:1px solid var(--border)" /></div>`;
+        mediaHtml = `<div style="margin-top:8px"><img src="${escapeHtml(a.media_path)}" alt="${escapeHtml(a.title)}" loading="lazy" decoding="async" style="max-width:100%;max-height:320px;border-radius:8px;border:1px solid var(--border)" /></div>`;
       } else if (a.media_path && a.media_type === "video") {
-        mediaHtml = `<div style="margin-top:8px"><video src="${escapeHtml(a.media_path)}" controls style="max-width:100%;max-height:340px;border-radius:8px;background:#000"></video></div>`;
+        mediaHtml = `<div style="margin-top:8px"><video src="${escapeHtml(a.media_path)}" controls preload="metadata" style="max-width:100%;max-height:340px;border-radius:8px;background:#000"></video></div>`;
       }
       return `
         <div class="upcoming-row" style="align-items:flex-start">
@@ -252,6 +324,11 @@ async function loadAnnouncements() {
       `;
     })
     .join("");
+}
+
+async function loadAnnouncements() {
+  const rows = await api("/api/announcements");
+  renderAnnouncementsList(rows);
 }
 
 function openAnnouncementModalById(id) {
@@ -277,8 +354,11 @@ async function submitAnnouncement(e) {
   fd.append("title", document.getElementById("annTitle").value);
   fd.append("priority", document.getElementById("annPriority").value);
   fd.append("content", document.getElementById("annContent").value);
-  const mediaFile = document.getElementById("annMedia")?.files[0];
-  if (mediaFile) fd.append("media", mediaFile);
+  const rawMedia = document.getElementById("annMedia")?.files[0];
+  if (rawMedia) {
+    const mediaFile = rawMedia.type?.startsWith("image/") ? await compressImageFile(rawMedia, 1280, 0.8) : rawMedia;
+    fd.append("media", mediaFile);
+  }
 
   try {
     if (id) {
@@ -306,9 +386,7 @@ async function deleteAnnouncement(id) {
   }
 }
 
-async function loadDashboard() {
-  await loadAnnouncements();
-  const data = await api("/api/dashboard");
+function renderDashboard(data) {
   const s = data.stats;
   document.getElementById("statsGrid").innerHTML = `
     <div class="stat-card">
@@ -355,6 +433,21 @@ async function loadDashboard() {
       `;
     })
     .join("");
+}
+
+async function loadDashboard() {
+  const [, dashData] = await Promise.all([loadAnnouncements(), api("/api/dashboard")]);
+  renderDashboard(dashData);
+}
+
+async function initBootstrap() {
+  const data = await api("/api/bootstrap");
+  state.isAdmin = Boolean(data.authenticated);
+  state.admin = data.admin || null;
+  applyAuthUI();
+  applyBrandingLogo(data.logo_url);
+  renderAnnouncementsList(data.announcements || []);
+  renderDashboard(data);
 }
 
 // --- INVENTORY ---
@@ -491,7 +584,10 @@ async function loadLoans() {
     .join("");
 }
 
-function openLoanModal() {
+async function openLoanModal() {
+  if (!state.inventory.length) {
+    await loadInventory();
+  }
   const select = document.getElementById("loanInventoryId");
   select.innerHTML = state.inventory
     .filter((i) => i.quantity > 0)
@@ -1075,7 +1171,7 @@ async function submitAssignment(e) {
     }
     closeModal("assignmentModal");
     loadAssignments();
-    loadDashboard();
+    refreshStudentsIfVisible();
   } catch (err) {
     showToast(err.message, true);
   }
@@ -1087,7 +1183,7 @@ async function deleteAssignment(id) {
     await api(`/api/assignments/${id}`, { method: "DELETE" });
     showToast("Tugas dihapus.");
     loadAssignments();
-    loadDashboard();
+    refreshStudentsIfVisible();
   } catch (err) {
     showToast(err.message, true);
   }
@@ -1188,8 +1284,7 @@ async function submitStudentTask(e) {
   fd.append("gdrive_url", document.getElementById("subGdrive").value);
   fd.append("gform_confirmed", document.getElementById("subGformConfirmed").checked ? "1" : "0");
   fd.append("notes", document.getElementById("subNotes").value);
-  const file = document.getElementById("subFile").files[0];
-  if (file) fd.append("file", file);
+  const rawFile = document.getElementById("subFile").files[0];
 
   const answers = [];
   if (task && task.task_type === "mcq") {
@@ -1208,32 +1303,44 @@ async function submitStudentTask(e) {
   const origText = submitBtn ? submitBtn.textContent : "Kirim Tugas";
   if (submitBtn) {
     submitBtn.disabled = true;
-    submitBtn.textContent = "Antrean Pengiriman...";
+    submitBtn.textContent = "Mempersiapkan pengiriman...";
   }
 
   try {
+    let uploadFile = rawFile;
+    if (uploadFile && uploadFile.type?.startsWith("image/")) {
+      uploadFile = await compressImageFile(uploadFile, 1280, 0.78);
+    }
+
     // If Google Drive Web App is configured and student attached a file, upload directly to Teacher's Google Drive!
-    if (file) {
+    let uploadedToGdrive = false;
+    if (uploadFile) {
       try {
-        const gdriveCfg = await api("/api/settings/gdrive");
-        if (gdriveCfg.enabled && gdriveCfg.webapp_url) {
+        if (!state.gdriveCfg) {
+          state.gdriveCfg = await api("/api/settings/gdrive");
+        }
+        if (state.gdriveCfg.enabled && state.gdriveCfg.webapp_url) {
           if (submitBtn) submitBtn.textContent = "Mengunggah ke Google Drive...";
           const gUrl = await uploadFileToTeacherGdrive(
-            gdriveCfg.webapp_url,
-            file,
+            state.gdriveCfg.webapp_url,
+            uploadFile,
             document.getElementById("subStudentName").value,
             document.getElementById("subStudentClass").value
           );
           if (gUrl) {
             fd.set("gdrive_url", gUrl);
-            fd.delete("file");
+            uploadedToGdrive = true;
           }
         }
       } catch {
         // Fallback to normal server upload if GDrive script fails
       }
+      if (!uploadedToGdrive) {
+        fd.append("file", uploadFile);
+      }
     }
 
+    if (submitBtn) submitBtn.textContent = "Mengirim tugas...";
     const res = await api("/api/submissions", { method: "POST", body: fd, staggerQueue: true });
     if (res.score !== null && res.score !== undefined) {
       showToast(`Tugas terkirim! Nilai otomatis Anda: ${res.score}`);
@@ -1242,8 +1349,10 @@ async function submitStudentTask(e) {
     }
     closeModal("submissionModal");
     loadAssignments();
-    loadDashboard();
-    if (state.isAdmin) loadSubmissions();
+    refreshStudentsIfVisible();
+    if (state.isAdmin && document.getElementById("sub-task-subs")?.classList.contains("active")) {
+      loadSubmissions();
+    }
     if (res.score !== null && res.score !== undefined) {
       res.assignment_title = task ? task.title : "Tugas Bengkel";
       res.assignment_subject = task ? task.subject : "";
@@ -1363,9 +1472,10 @@ async function bulkDeleteSubmissions() {
       body: JSON.stringify({ ids }),
     });
     showToast(`${ids.length} tugas siswa berhasil dihapus.`);
+    state.submissionDetails = {};
     loadSubmissions();
     loadAssignments();
-    loadDashboard();
+    refreshStudentsIfVisible();
   } catch (err) {
     showToast(err.message, true);
   }
@@ -1376,8 +1486,18 @@ function openGradeModalById(subId) {
   if (sub) openGradeModal(sub);
 }
 
-function openDetailGradeModalById(subId) {
-  const sub = state.submissions.find((s) => s.id === subId);
+async function openDetailGradeModalById(subId) {
+  let sub = state.submissionDetails[subId];
+  if (!sub) {
+    try {
+      const nis = document.getElementById("nisLookupInput")?.value.trim() || "";
+      const qs = !state.isAdmin && nis ? `?nis=${encodeURIComponent(nis)}` : "";
+      sub = await api(`/api/submissions/${subId}${qs}`);
+      state.submissionDetails[subId] = sub;
+    } catch {
+      sub = state.submissions.find((s) => s.id === subId);
+    }
+  }
   if (sub) openDetailGradeModal(sub);
 }
 
@@ -1385,10 +1505,11 @@ async function deleteSubmission(subId) {
   if (!confirm("Yakin ingin menghapus pengumpulan tugas siswa ini?")) return;
   try {
     await api(`/api/submissions/${subId}`, { method: "DELETE" });
+    delete state.submissionDetails[subId];
     showToast("Tugas siswa berhasil dihapus.");
     loadSubmissions();
     loadAssignments();
-    loadDashboard();
+    refreshStudentsIfVisible();
   } catch (err) {
     showToast(err.message, true);
   }
@@ -1414,9 +1535,11 @@ async function submitGrade(e) {
         feedback: document.getElementById("gradeFeedback").value,
       }),
     });
+    delete state.submissionDetails[id];
     showToast("Nilai tugas disimpan.");
     closeModal("gradeModal");
     loadSubmissions();
+    refreshStudentsIfVisible();
   } catch (err) {
     showToast(err.message, true);
   }
@@ -1477,7 +1600,10 @@ async function loadStockOpnames() {
     .join("");
 }
 
-function openOpnameModal() {
+async function openOpnameModal() {
+  if (!state.inventory.length) {
+    await loadInventory();
+  }
   if (!state.inventory.length) {
     showToast("Data barang inventaris masih kosong.", true);
     return;
@@ -1829,11 +1955,12 @@ async function openGdriveSettingModal() {
 async function submitGdriveSetting(e) {
   e.preventDefault();
   try {
-    await api("/api/settings/gdrive", {
+    const res = await api("/api/settings/gdrive", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ webapp_url: document.getElementById("gdriveWebappUrl").value }),
     });
+    state.gdriveCfg = { enabled: res.enabled, webapp_url: res.webapp_url };
     showToast("Pengaturan Upload Google Drive disimpan.");
     closeModal("gdriveSettingModal");
   } catch (err) {
@@ -1869,10 +1996,43 @@ async function submitAiSetting(e) {
 }
 
 // --- DATA SISWA & REKAP TUGAS ---
+function refreshStudentsIfVisible() {
+  const cls = document.getElementById("studentClassFilter")?.value;
+  if (cls && state.activeTab === "students") {
+    loadStudents();
+  }
+}
+
+async function onSubClassChange() {
+  const cls = document.getElementById("subStudentClass")?.value || "";
+  const dl = document.getElementById("subStudentNameList");
+  if (!dl) return;
+  if (!cls) {
+    dl.innerHTML = "";
+    return;
+  }
+  try {
+    let roster = state.classRosterCache[cls];
+    if (!roster) {
+      const data = await api(`/api/students?class_name=${encodeURIComponent(cls)}`);
+      roster = (data.students || []).map((s) => s.name);
+      state.classRosterCache[cls] = roster;
+    }
+    dl.innerHTML = roster.map((name) => `<option value="${escapeHtml(name)}"></option>`).join("");
+  } catch {
+    // ignore autocomplete failures
+  }
+}
+
 async function loadStudents() {
   const cls = document.getElementById("studentClassFilter").value;
   const thead = document.getElementById("studentsTableHead");
   const tbody = document.getElementById("studentsTableBody");
+  const unmatchedBanner = document.getElementById("studentsUnmatchedBanner");
+  if (unmatchedBanner) {
+    unmatchedBanner.classList.add("hidden");
+    unmatchedBanner.innerHTML = "";
+  }
 
   if (!cls) {
     thead.innerHTML = `<tr><th>No. Absen</th><th>Nama Siswa</th><th>Rekap Tugas &amp; Nilai</th></tr>`;
@@ -1881,9 +2041,11 @@ async function loadStudents() {
   }
 
   try {
-    const data = await api(`/api/students?class_name=${encodeURIComponent(cls)}`);
+    const data = await api(`/api/students?class_name=${encodeURIComponent(cls)}`, { cache: "no-store" });
     const students = data.students || [];
     const tasks = data.assignments || [];
+    const unmatched = data.unmatched_submissions || [];
+    state.classRosterCache[cls] = students.map((s) => s.name);
 
     const taskHeaders = tasks
       .map((t) => `<th style="min-width:140px">${escapeHtml(t.title)}<div class="muted" style="font-size:11px;font-weight:500">${escapeHtml(t.subject)}</div></th>`)
@@ -1902,36 +2064,50 @@ async function loadStudents() {
     const colCount = 2 + (state.isAdmin ? 2 : 0) + Math.max(1, tasks.length);
     if (!students.length) {
       tbody.innerHTML = `<tr><td colspan="${colCount}" class="muted">Belum ada data siswa di kelas ${escapeHtml(cls)}. Admin dapat mengimpor data siswa via Excel.</td></tr>`;
-      return;
+    } else {
+      tbody.innerHTML = students
+        .map((st) => {
+          const taskCells = tasks.length
+            ? st.task_statuses
+                .map((ts) =>
+                  ts.submitted
+                    ? `<td><span class="badge badge-green">✓ ${ts.score !== null && ts.score !== undefined ? `Nilai: ${ts.score}` : "Sudah Kumpul"}</span></td>`
+                    : `<td><span class="badge badge-red">✗ Belum</span></td>`
+                )
+                .join("")
+            : `<td class="muted">-</td>`;
+
+          return `
+            <tr>
+              <td><strong>${st.absent_no}</strong></td>
+              <td><strong>${escapeHtml(st.name)}</strong></td>
+              ${state.isAdmin ? `<td>${escapeHtml(st.nis || "-")}</td>` : ""}
+              ${taskCells}
+              ${
+                state.isAdmin
+                  ? `<td><button class="btn btn-sm btn-red" onclick="deleteStudent(${st.id})">Hapus</button></td>`
+                  : ""
+              }
+            </tr>
+          `;
+        })
+        .join("");
     }
 
-    tbody.innerHTML = students
-      .map((st) => {
-        const taskCells = tasks.length
-          ? st.task_statuses
-              .map((ts) =>
-                ts.submitted
-                  ? `<td><span class="badge badge-green">✓ ${ts.score !== null && ts.score !== undefined ? `Nilai: ${ts.score}` : "Sudah Kumpul"}</span></td>`
-                  : `<td><span class="badge badge-red">✗ Belum</span></td>`
-              )
-              .join("")
-          : `<td class="muted">-</td>`;
-
-        return `
-          <tr>
-            <td><strong>${st.absent_no}</strong></td>
-            <td><strong>${escapeHtml(st.name)}</strong></td>
-            ${state.isAdmin ? `<td>${escapeHtml(st.nis || "-")}</td>` : ""}
-            ${taskCells}
-            ${
-              state.isAdmin
-                ? `<td><button class="btn btn-sm btn-red" onclick="deleteStudent(${st.id})">Hapus</button></td>`
-                : ""
-            }
-          </tr>
-        `;
-      })
-      .join("");
+    if (state.isAdmin && unmatchedBanner && unmatched.length) {
+      const itemsHtml = unmatched
+        .map(
+          (u) =>
+            `<li><strong>${escapeHtml(u.student_name)}</strong> (NIS: ${escapeHtml(u.student_nis || "-")}) — ${escapeHtml(u.assignment_title)}${u.score !== null && u.score !== undefined ? ` • <strong>Nilai: ${u.score}</strong>` : ""}</li>`
+        )
+        .join("");
+      unmatchedBanner.innerHTML = `
+        <strong>Catatan (${unmatched.length} pengumpulan belum cocok dengan daftar absen ${escapeHtml(cls)}):</strong>
+        <div class="muted" style="font-size:12.5px;margin:4px 0">Siswa berikut mengirim tugas di kelas ini tetapi nama/NIS-nya berbeda jauh atau belum terdaftar di daftar siswa:</div>
+        <ul style="margin:4px 0 0 18px;font-size:12.5px">${itemsHtml}</ul>
+      `;
+      unmatchedBanner.classList.remove("hidden");
+    }
   } catch (err) {
     tbody.innerHTML = `<tr><td colspan="4" class="muted">${escapeHtml(err.message)}</td></tr>`;
   }
@@ -2153,7 +2329,8 @@ async function submitSidangAppeal(e) {
   fd.append("plagiarism_score", document.getElementById("appealPlagScore").value);
   fd.append("appeal_notes", document.getElementById("appealNotes").value);
   const pdfFile = document.getElementById("sidangPdfFile").files[0];
-  const imgFile = document.getElementById("appealScreenshot").files[0];
+  const rawImgFile = document.getElementById("appealScreenshot").files[0];
+  const imgFile = rawImgFile ? await compressImageFile(rawImgFile, 1280, 0.8) : null;
   if (pdfFile) fd.append("file", pdfFile);
   if (imgFile) fd.append("screenshot", imgFile);
 
@@ -2305,19 +2482,11 @@ async function submitLogin(e) {
     });
     state.isAdmin = true;
     state.admin = res.admin;
+    state.submissionDetails = {};
     applyAuthUI();
     closeModal("loginModal");
     showToast("Berhasil login sebagai Admin.");
-    loadAnnouncements();
-    loadStudents();
-    loadSidangList();
-    loadInventory();
-    loadLoans();
-    loadStockOpnames();
-    loadDocuments();
-    loadMaterials();
-    loadAssignments();
-    loadSubmissions();
+    switchTab(state.activeTab || "dashboard");
   } catch (err) {
     showToast(err.message, true);
   }
@@ -2327,18 +2496,14 @@ async function logoutAdmin() {
   await api("/api/logout", { method: "POST" });
   state.isAdmin = false;
   state.admin = null;
+  state.submissionDetails = {};
   applyAuthUI();
   showToast("Anda telah keluar dari mode Admin.");
   if (document.getElementById("tab-documents")?.classList.contains("active")) {
     switchTab("dashboard");
+  } else {
+    switchTab(state.activeTab || "dashboard");
   }
-  loadStudents();
-  loadSidangList();
-  loadInventory();
-  loadLoans();
-  loadDocuments();
-  loadAssignments();
-  loadSubmissions();
 }
 
 // --- INIT ---
@@ -2355,7 +2520,5 @@ document.addEventListener("DOMContentLoaded", async () => {
   updateClock();
   setInterval(updateClock, 30000);
 
-  await checkAuth();
-  await loadBranding();
-  await loadDashboard();
+  await initBootstrap();
 });
