@@ -1195,6 +1195,20 @@ function openSubmissionModal(assignmentId) {
   if (!task) return;
   document.getElementById("submissionForm").reset();
   document.getElementById("subAssignmentId").value = assignmentId;
+
+  // Kunci kelas sesuai kelas tugas supaya pengumpulan tidak masuk ke kelas lain.
+  const classSelect = document.getElementById("subStudentClass");
+  classSelect.disabled = false;
+  const targetClassKey = String(task.class_name || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+  const matchedOption = Array.from(classSelect.options).find(
+    (opt) => opt.value && opt.value.toUpperCase().replace(/[^A-Z0-9]/g, "") === targetClassKey
+  );
+  if (matchedOption) {
+    classSelect.value = matchedOption.value;
+    classSelect.disabled = true;
+    onSubClassChange();
+  }
+
   document.getElementById("subTaskBanner").innerHTML = `
     <strong>${escapeHtml(task.title)}</strong><br/>
     <span>Jatuh Tempo: ${formatDateTime(task.due_date)} • Mode Koreksi: ${task.grading_mode === "auto" ? "Otomatis" : "Manual"}</span>
@@ -2072,7 +2086,9 @@ async function loadStudents() {
                 .map((ts) =>
                   ts.submitted
                     ? `<td><span class="badge badge-green">✓ ${ts.score !== null && ts.score !== undefined ? `Nilai: ${ts.score}` : "Sudah Kumpul"}</span></td>`
-                    : `<td><span class="badge badge-red">✗ Belum</span></td>`
+                    : ts.applies === false
+                      ? `<td class="muted">–</td>`
+                      : `<td><span class="badge badge-red">✗ Belum</span></td>`
                 )
                 .join("")
             : `<td class="muted">-</td>`;
