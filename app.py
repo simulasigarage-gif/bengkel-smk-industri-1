@@ -584,6 +584,8 @@ class BengkelHandler(BaseHTTPRequestHandler):
             return self.handle_list_students(query)
         if path == "/api/students/template":
             return self.handle_download_student_template()
+        if path == "/api/inventory/template":
+            return self.handle_download_inventory_template()
         if path == "/api/sidang":
             return self.handle_list_sidang(query)
 
@@ -652,6 +654,10 @@ class BengkelHandler(BaseHTTPRequestHandler):
                 if not self.require_admin():
                     return
                 return self.handle_import_students()
+            if path == "/api/inventory/import":
+                if not self.require_admin():
+                    return
+                return self.handle_import_inventory()
             if path == "/api/sidang/upload":
                 return self.handle_sidang_upload()
             if path == "/api/sidang/appeal":
@@ -1831,6 +1837,76 @@ class BengkelHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def handle_download_inventory_template(self) -> None:
+        rows = [
+            ["Kode Barang", "Nama Barang", "Kategori", "Jumlah", "Satuan", "Kondisi", "Lokasi", "Keterangan"],
+            ["BRG-001", "Kunci Ring Pas 8-24mm", "Alat Tangan", "5", "Set", "Baik", "Rak A1", "Set kunci bengkel"],
+            ["BRG-002", "Multimeter Digital", "Alat Ukur", "3", "Unit", "Baik", "Lemari Alat Ukur", "Untuk praktik kelistrikan"],
+        ]
+        data = self.build_xlsx_bytes(rows)
+        self.send_response(200)
+        self.send_header("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+        self.send_header("Content-Disposition", 'attachment; filename="Template_Data_Barang_Bengkel.xlsx"')
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def handle_import_inventory(self) -> None:
+        _, files = self.parse_multipart()
+        file_info = files.get("file")
+        if not file_info or not file_info.get("content"):
+            raise ValueError("Pilih file Excel (.xlsx atau .csv) terlebih dahulu.")
+        fname = (file_info.get("filename") or "").lower()
+        content = file_info["content"]
+        if fname.endswith(".xlsx"):
+            rows = self.parse_xlsx_rows(content)
+        elif fname.endswith(".csv"):
+            text = content.decode("utf-8-sig", errors="replace")
+            rows = list(csv.reader(io.StringIO(text)))
+        else:
+            raise ValueError("Format file harus .xlsx (Excel) atau .csv.")
+
+        imported = 0
+        ts = now_iso()
+        with get_db() as conn:
+            for idx, r in enumerate(rows):
+                cells = [c.strip() for c in r]
+                if not any(cells):
+                    continue
+                first_lower = cells[0].lower()
+                second_lower = (cells[1] if len(cells) > 1 else "").lower()
+                if idx == 0 and any(h in first_lower or h in second_lower for h in ("kode", "nama barang", "kategori")):
+                    continue
+                code = (cells[0] if len(cells) > 0 else "").strip()
+                name = re.sub(r"\s+", " ", (cells[1] if len(cells) > 1 else "").strip())
+                if not name:
+                    continue
+                if not code:
+                    code = f"BRG-{secrets.token_hex(3).upper()}"
+                category = (cells[2] if len(cells) > 2 and cells[2] else "Alat Tangan").strip()
+                try:
+                    quantity = max(0, int(float(cells[3]))) if len(cells) > 3 and cells[3] else 1
+                except ValueError:
+                    quantity = 1
+                unit = (cells[4] if len(cells) > 4 and cells[4] else "Unit").strip()
+                condition = (cells[5] if len(cells) > 5 and cells[5] else "Baik").strip()
+                location = (cells[6] if len(cells) > 6 else "").strip()
+                notes = (cells[7] if len(cells) > 7 else "").strip()
+
+                existing = conn.execute("SELECT id FROM inventory WHERE code = ?", (code,)).fetchone()
+                if existing:
+                    conn.execute(
+                        "UPDATE inventory SET name = ?, category = ?, quantity = ?, unit = ?, condition = ?, location = ?, notes = ?, updated_at = ? WHERE id = ?",
+                        (name, category, quantity, unit, condition, location, notes, ts, existing["id"]),
+                    )
+                else:
+                    conn.execute(
+                        "INSERT INTO inventory (code, name, category, quantity, unit, condition, location, notes, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (code, name, category, quantity, unit, condition, location, notes, ts),
+                    )
+                imported += 1
+        self.send_json(200, {"ok": True, "imported": imported})
+
     def handle_import_students(self) -> None:
         _, files = self.parse_multipart()
         file_info = files.get("file")
@@ -2267,9 +2343,27 @@ class BengkelHandler(BaseHTTPRequestHandler):
             raise ValueError("Tugas, Nama Siswa, NIS, dan Kelas wajib diisi.")
 
         with get_db() as conn:
+            has_students = conn.execute("SELECT 1 FROM students LIMIT 1").fetchone()
+            if has_students:
+                nis_key = normalize_nis_key(student_nis)
+                matched = None
+                for st_row in conn.execute("SELECT name, nis FROM students").fetchall():
+                    if normalize_nis_key(st_row["nis"] or "") == nis_key and nis_key:
+                        matched = st_row
+                        break
+                if not matched:
+                    raise ValueError("Verifikasi gagal: NIS tidak terdaftar di Data Siswa.")
+                if re.sub(r"\s+", " ", (matched["name"] or "").strip()).lower() != student_name.lower():
+                    raise ValueError("Verifikasi gagal: Nama Siswa tidak sesuai dengan NIS yang terdaftar.")
+
             task = conn.execute("SELECT * FROM assignments WHERE id = ?", (assignment_id,)).fetchone()
             if not task:
                 raise ValueError("Tugas tidak ditemukan.")
+
+            sub_nis_key = normalize_nis_key(student_nis)
+            for ex_sub in conn.execute("SELECT student_nis FROM submissions WHERE assignment_id = ?", (assignment_id,)).fetchall():
+                if normalize_nis_key(ex_sub["student_nis"] or "") == sub_nis_key and sub_nis_key:
+                    raise ValueError("Anda sudah mengerjakan dan mengirim tugas ini. Jawaban hanya dapat dilihat, tidak dapat dikirim ulang.")
 
             current_time = now_iso()
             is_late = 1 if current_time > task["due_date"] else 0
