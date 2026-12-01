@@ -830,7 +830,7 @@ async function loadAssignments() {
         ? "Upload Foto Catatan"
         : a.task_type === "upload"
         ? "Kumpulkan Tugas"
-        : "Lihat Tugas";
+        : (state.isAdmin ? "Lihat Tugas" : "Mengerjakan Tugas");
       return `
         <div class="item-card">
           <div>
@@ -2120,6 +2120,24 @@ async function onSubClassChange() {
   }
 }
 
+function openInventoryImportModal() {
+  document.getElementById("inventoryImportForm").reset();
+  openModal("inventoryImportModal");
+}
+
+async function submitInventoryImport(e) {
+  e.preventDefault();
+  const fileInput = document.getElementById("invImportFile");
+  const file = fileInput.files[0];
+  if (!file) return alert("Pilih file Excel (.xlsx atau .csv) terlebih dahulu.");
+  const fd = new FormData();
+  fd.append("file", file);
+  const res = await api("/api/inventory/import", { method: "POST", body: fd });
+  closeModal("inventoryImportModal");
+  alert(`Berhasil mengimpor ${res.imported} data barang.`);
+  loadInventory();
+}
+
 async function loadStudents() {
   const cls = document.getElementById("studentClassFilter").value;
   const thead = document.getElementById("studentsTableHead");
@@ -2131,8 +2149,8 @@ async function loadStudents() {
   }
 
   if (!cls) {
-    thead.innerHTML = `<tr><th>No. Absen</th><th>Nama Siswa</th><th>Rekap Tugas &amp; Nilai</th></tr>`;
-    tbody.innerHTML = `<tr><td colspan="3" class="muted">Silakan pilih kelas terlebih dahulu untuk menampilkan data siswa.</td></tr>`;
+    thead.innerHTML = `<tr><th>No. Absen</th><th>Nama Siswa</th><th>NIS</th><th>Rekap Tugas &amp; Nilai</th></tr>`;
+    tbody.innerHTML = `<tr><td colspan="4" class="muted">Silakan pilih kelas terlebih dahulu untuk menampilkan data siswa.</td></tr>`;
     return;
   }
 
@@ -2151,13 +2169,13 @@ async function loadStudents() {
       <tr>
         <th style="width:90px">No. Absen</th>
         <th>Nama Siswa</th>
-        ${state.isAdmin ? "<th>NIS</th>" : ""}
+        <th>NIS</th>
         ${tasks.length ? taskHeaders : "<th>Tugas</th>"}
         ${state.isAdmin ? "<th>Aksi</th>" : ""}
       </tr>
     `;
 
-    const colCount = 2 + (state.isAdmin ? 2 : 0) + Math.max(1, tasks.length);
+    const colCount = 3 + (state.isAdmin ? 1 : 0) + Math.max(1, tasks.length);
     if (!students.length) {
       tbody.innerHTML = `<tr><td colspan="${colCount}" class="muted">Belum ada data siswa di kelas ${escapeHtml(cls)}. Admin dapat mengimpor data siswa via Excel.</td></tr>`;
     } else {
@@ -2179,7 +2197,7 @@ async function loadStudents() {
             <tr>
               <td><strong>${st.absent_no}</strong></td>
               <td><strong>${escapeHtml(st.name)}</strong></td>
-              ${state.isAdmin ? `<td>${escapeHtml(st.nis || "-")}</td>` : ""}
+              <td>${escapeHtml(st.nis || "-")}</td>
               ${taskCells}
               ${
                 state.isAdmin
