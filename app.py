@@ -266,6 +266,10 @@ def init_db() -> None:
                 title TEXT NOT NULL,
                 content TEXT NOT NULL,
                 priority TEXT NOT NULL DEFAULT 'Penting',
+                media_path TEXT,
+                media_name TEXT,
+                media_type TEXT NOT NULL DEFAULT '',
+                gdrive_url TEXT NOT NULL DEFAULT '',
                 updated_by TEXT NOT NULL DEFAULT 'Admin Bengkel',
                 updated_at TEXT NOT NULL
             );
@@ -302,6 +306,7 @@ def init_db() -> None:
                 appeal_screenshot_name TEXT,
                 appeal_notes TEXT NOT NULL DEFAULT '',
                 admin_decision_notes TEXT NOT NULL DEFAULT '',
+                gdrive_url TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL,
                 reviewed_at TEXT
             );
@@ -326,6 +331,8 @@ def init_db() -> None:
             "ALTER TABLE announcements ADD COLUMN media_path TEXT",
             "ALTER TABLE announcements ADD COLUMN media_name TEXT",
             "ALTER TABLE announcements ADD COLUMN media_type TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE announcements ADD COLUMN gdrive_url TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE sidang_submissions ADD COLUMN gdrive_url TEXT NOT NULL DEFAULT ''",
         ]:
             try:
                 conn.execute(alter_sql)
@@ -377,9 +384,9 @@ def init_db() -> None:
                 VALUES (?, ?, ?, ?, ?, ?)
                 """,
                 [
-                    ("SOP Keselamatan & Kesehatan Kerja (K3) Bengkel", "SOP Bengkel", "Panduan wajib K3 sebelum memulai praktik di bengkel SMK Industri Nasional 1.", "https://drive.google.com", "Admin Bengkel", ts),
-                    ("Jadwal Penggunaan Bengkel Semester Genap", "Jadwal Praktik", "Pembagian jadwal praktik kelas X, XI, dan XII.", "https://drive.google.com", "Admin Bengkel", ts),
-                    ("Format Berita Acara Kerusakan Alat", "Administrasi", "Formulir pelaporan apabila terdapat alat bengkel yang rusak saat praktik.", "https://drive.google.com", "Admin Bengkel", ts),
+                    ("SOP Keselamatan & Kesehatan Kerja (K3) Bengkel", "SOP Bengkel", "Panduan wajib K3 sebelum memulai praktik di bengkel SMK Industri Nasional 1.", "", "Admin Bengkel", ts),
+                    ("Jadwal Penggunaan Bengkel Semester Genap", "Jadwal Praktik", "Pembagian jadwal praktik kelas X, XI, dan XII.", "", "Admin Bengkel", ts),
+                    ("Format Berita Acara Kerusakan Alat", "Administrasi", "Formulir pelaporan apabila terdapat alat bengkel yang rusak saat praktik.", "", "Admin Bengkel", ts),
                 ],
             )
             due_soon = (now_wib() + timedelta(days=3)).strftime("%Y-%m-%dT16:00")
@@ -395,7 +402,7 @@ def init_db() -> None:
                         "Pemeliharaan Kelistrikan",
                         "XI TKR / XI TSM",
                         "Unduh Job Sheet di Google Drive, kerjakan lembar kerja, lalu isi kuis evaluasi di Google Form sebelum jatuh tempo.",
-                        "https://drive.google.com",
+                        "",
                         "https://docs.google.com/forms",
                         due_soon,
                         1,
@@ -406,7 +413,7 @@ def init_db() -> None:
                         "Dasar Kejuruan Industri",
                         "X Teknik Industri",
                         "Kumpulkan laporan praktik dalam format PDF atau tempel link Google Drive hasil laporan Anda.",
-                        "https://drive.google.com",
+                        "",
                         "",
                         due_next_week,
                         0,
@@ -649,6 +656,11 @@ class BengkelHandler(BaseHTTPRequestHandler):
                 return self.handle_sidang_upload()
             if path == "/api/sidang/appeal":
                 return self.handle_sidang_appeal()
+            if path.startswith("/api/sidang/") and path.endswith("/gdrive"):
+                if not self.require_admin():
+                    return
+                sid = int(path.split("/")[-2])
+                return self.handle_sidang_upload_gdrive(sid)
 
             self.send_json(404, {"error": "Endpoint tidak ditemukan."})
         except ValueError as exc:
@@ -2024,6 +2036,58 @@ class BengkelHandler(BaseHTTPRequestHandler):
                 conn.execute("DELETE FROM settings WHERE key = 'gdrive_webapp_url'")
         self.send_json(200, {"ok": True, "enabled": bool(webapp_url), "webapp_url": webapp_url})
 
+    def handle_sidang_upload_gdrive(self, sid: int) -> None:
+        with get_db() as conn:
+            row = conn.execute("SELECT pdf_path, pdf_name, gdrive_url FROM sidang_submissions WHERE id = ?", (sid,)).fetchone()
+            if not row:
+                return self.send_json(404, {"error": "Data sidang tidak ditemukan."})
+            if row["gdrive_url"]:
+                return self.send_json(200, {"ok": True, "gdrive_url": row["gdrive_url"], "already": True})
+            pdf_path = row["pdf_path"]
+            if not pdf_path:
+                raise ValueError("File PDF tidak ditemukan di server.")
+            # Resolve local file
+            rel = pdf_path.lstrip("/")
+            local_file = BASE_DIR / rel if not Path(pdf_path).is_absolute() else Path(pdf_path)
+            if not local_file.exists():
+                # try uploads path
+                local_file = BASE_DIR / pdf_path.lstrip("/")
+            if not local_file.exists():
+                raise ValueError("File PDF tidak ditemukan di server.")
+            gdrive_url_setting = ""
+            with get_db() as c2:
+                r = c2.execute("SELECT value FROM settings WHERE key = 'gdrive_webapp_url'").fetchone()
+                gdrive_url_setting = (r["value"] if r else "").strip()
+            if not gdrive_url_setting:
+                raise ValueError("URL Google Drive Web App belum diatur. Set dulu di pengaturan.")
+            content = local_file.read_bytes()
+            import base64
+            b64 = base64.b64encode(content).decode("ascii")
+            payload = json.dumps({
+                "filename": row["pdf_name"] or local_file.name,
+                "mimeType": "application/pdf",
+                "data": b64,
+                "studentName": "Sidang",
+                "studentClass": "",
+            }).encode("utf-8")
+            req = urllib.request.Request(
+                gdrive_url_setting,
+                data=payload,
+                headers={"Content-Type": "text/plain;charset=utf-8"},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=60) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+            except Exception as exc:
+                raise ValueError(f"Gagal upload ke Google Drive: {exc}")
+            url = data.get("url") or ""
+            if not url:
+                raise ValueError("Google Drive tidak mengembalikan URL file.")
+            with get_db() as conn2:
+                conn2.execute("UPDATE sidang_submissions SET gdrive_url = ? WHERE id = ?", (url, sid))
+            self.send_json(200, {"ok": True, "gdrive_url": url})
+
     def grade_essay_with_gemini(self, api_key: str, questions: list, answers: list) -> tuple[int, str, list] | None:
         items_text = []
         for idx, q in enumerate(questions):
@@ -2292,16 +2356,20 @@ class BengkelHandler(BaseHTTPRequestHandler):
         self.send_json(200, {"logo_url": row["value"] if row else ""})
 
     def handle_upload_logo(self) -> None:
-        _, files = self.parse_multipart()
+        fields, files = self.parse_multipart()
+        gdrive_url = (fields.get("gdrive_url") or "").strip()
         file_info = files.get("logo") or files.get("file")
-        if not file_info or not file_info.get("content"):
-            raise ValueError("Pilih file gambar logo terlebih dahulu.")
-        if self.detect_media_type(file_info.get("filename", "")) != "image":
-            raise ValueError("Logo harus berupa file gambar (.png, .jpg, .webp, .svg).")
-        logo_path, _ = save_uploaded_file(file_info, BRANDING_UPLOAD_DIR)
+        if gdrive_url and not file_info:
+            logo_path = gdrive_url
+        else:
+            if not file_info or not file_info.get("content"):
+                raise ValueError("Pilih file gambar logo terlebih dahulu.")
+            if self.detect_media_type(file_info.get("filename", "")) != "image":
+                raise ValueError("Logo harus berupa file gambar (.png, .jpg, .webp, .svg).")
+            logo_path = save_uploaded_file(file_info, BRANDING_UPLOAD_DIR)[0]
         with get_db() as conn:
             old = conn.execute("SELECT value FROM settings WHERE key = 'school_logo_url'").fetchone()
-            if old and old["value"]:
+            if old and old["value"] and not str(old["value"]).startswith("http"):
                 self.remove_upload_file(old["value"])
             conn.execute(
                 "INSERT INTO settings (key, value) VALUES ('school_logo_url', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -2322,14 +2390,20 @@ class BengkelHandler(BaseHTTPRequestHandler):
         if not title or not content:
             raise ValueError("Judul dan isi info penting wajib diisi.")
         media_info = files.get("media") or files.get("file")
-        media_path, media_name = save_uploaded_file(media_info, ANNOUNCEMENTS_UPLOAD_DIR)
-        media_type = self.detect_media_type(media_name or "") if media_path else ""
+        gdrive_url = (fields.get("gdrive_url") or "").strip()
+        if gdrive_url and not media_info:
+            media_path = gdrive_url
+            media_name = (fields.get("media_name") or "").strip()
+            media_type = (fields.get("media_type") or "").strip()
+        else:
+            media_path, media_name = save_uploaded_file(media_info, ANNOUNCEMENTS_UPLOAD_DIR)
+            media_type = self.detect_media_type(media_name or "") if media_path else ""
         admin = self.get_current_admin()
         updated_by = admin["full_name"] if admin else "Admin Bengkel"
         with get_db() as conn:
             cur = conn.execute(
-                "INSERT INTO announcements (title, content, priority, media_path, media_name, media_type, updated_by, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (title, content, priority, media_path, media_name, media_type, updated_by, now_iso()),
+                "INSERT INTO announcements (title, content, priority, media_path, media_name, media_type, gdrive_url, updated_by, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (title, content, priority, media_path, media_name, media_type, gdrive_url, updated_by, now_iso()),
             )
             row = conn.execute("SELECT * FROM announcements WHERE id = ?", (cur.lastrowid,)).fetchone()
         self.send_json(201, dict(row))
@@ -2345,14 +2419,24 @@ class BengkelHandler(BaseHTTPRequestHandler):
             media_path = existing["media_path"]
             media_name = existing["media_name"]
             media_type = existing["media_type"] or ""
+            gdrive_url = existing.get("gdrive_url") or ""
             media_info = files.get("media") or files.get("file")
-            if media_info and media_info.get("content"):
+            new_gdrive = (fields.get("gdrive_url") or "").strip()
+            if new_gdrive and not media_info:
+                if media_path and not str(media_path).startswith("http"):
+                    self.remove_upload_file(media_path)
+                media_path = new_gdrive
+                media_name = (fields.get("media_name") or media_name or "").strip()
+                media_type = (fields.get("media_type") or media_type or "").strip()
+                gdrive_url = new_gdrive
+            elif media_info and media_info.get("content"):
                 if media_path:
                     self.remove_upload_file(media_path)
                 media_path, media_name = save_uploaded_file(media_info, ANNOUNCEMENTS_UPLOAD_DIR)
                 media_type = self.detect_media_type(media_name or "")
+                gdrive_url = ""
             conn.execute(
-                "UPDATE announcements SET title = ?, content = ?, priority = ?, media_path = ?, media_name = ?, media_type = ?, updated_by = ?, updated_at = ? WHERE id = ?",
+                "UPDATE announcements SET title = ?, content = ?, priority = ?, media_path = ?, media_name = ?, media_type = ?, gdrive_url = ?, updated_by = ?, updated_at = ? WHERE id = ?",
                 (
                     (fields.get("title") or existing["title"]).strip(),
                     (fields.get("content") or existing["content"]).strip(),
@@ -2360,6 +2444,7 @@ class BengkelHandler(BaseHTTPRequestHandler):
                     media_path,
                     media_name,
                     media_type,
+                    gdrive_url,
                     updated_by,
                     now_iso(),
                     ann_id,
