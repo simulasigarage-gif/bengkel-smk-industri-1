@@ -201,7 +201,26 @@ async function checkAuth() {
   applyAuthUI();
 }
 
+const ASSIGNMENT_VIEW_MAP = {
+  "buat-tugas": "task-create",
+  "tugas-aktif": "task-list",
+  "pengumpulan-tugas": "task-subs",
+};
+
 function switchTab(tabName) {
+  if (Object.prototype.hasOwnProperty.call(ASSIGNMENT_VIEW_MAP, tabName)) {
+    state.activeTab = tabName;
+    document.querySelectorAll(".nav-tab").forEach((b) => {
+      b.classList.toggle("active", b.dataset.tab === tabName);
+    });
+    document.querySelectorAll(".tab-panel").forEach((p) => {
+      p.classList.toggle("active", p.id === "tab-assignments");
+    });
+    const targetSub = ASSIGNMENT_VIEW_MAP[tabName];
+    const subBtn = document.querySelector(`#tab-assignments .subtab[data-subtab="${targetSub}"]`);
+    if (subBtn) switchSubtab("assignments", targetSub, subBtn);
+    return;
+  }
   state.activeTab = tabName;
   document.querySelectorAll(".nav-tab").forEach((b) => {
     b.classList.toggle("active", b.dataset.tab === tabName);
@@ -241,6 +260,9 @@ function switchSubtab(section, targetId, btn) {
   if (targetId === "inv-items") loadInventory();
   else if (targetId === "inv-loans") loadLoans();
   else if (targetId === "inv-opname") loadStockOpnames();
+  else if (targetId === "task-create") {
+    // nothing to load; create entry point
+  }
   else if (targetId === "task-list") loadAssignments();
   else if (targetId === "task-subs") {
     if (!state.assignments.length) loadAssignments();
@@ -251,7 +273,8 @@ function switchSubtab(section, targetId, btn) {
 function applyBrandingLogo(logoUrl) {
   const box = document.getElementById("brandLogoBox");
   if (!box) return;
-  const logoSrc = logoUrl || "/static/logo.png?v=20261130";
+  let logoSrc = logoUrl || "/static/logo.png?v=20261130";
+  if (logoSrc && logoSrc.startsWith("http")) logoSrc = gdriveDirectUrl(logoSrc, "image");
   const currentImg = box.querySelector("img");
   if (currentImg && currentImg.getAttribute("src") === logoSrc) return;
   box.style.background = "transparent";
@@ -274,8 +297,14 @@ async function uploadSchoolLogo(e) {
   const rawFile = e.target.files[0];
   if (!rawFile) return;
   const file = await compressImageFile(rawFile, 360, 0.85);
+  const cfg = await ensureGdriveCfg();
   const fd = new FormData();
-  fd.append("logo", file);
+  let uploaded = false;
+  if (cfg.enabled && cfg.webapp_url) {
+    const gUrl = await uploadFileToGdrive(cfg.webapp_url, file, "Admin", "Logo");
+    if (gUrl) { fd.append("gdrive_url", gUrl); uploaded = true; }
+  }
+  if (!uploaded) fd.append("logo", file);
   try {
     const res = await api("/api/branding/logo", { method: "POST", body: fd });
     showToast("Logo sekolah berhasil diperbarui!");
@@ -299,11 +328,14 @@ function renderAnnouncementsList(rows) {
     .map((a) => {
       const badgeCls =
         a.priority === "Penting" ? "badge-red" : a.priority === "Peringatan" ? "badge-amber" : "badge-blue";
+      let mediaSrc = a.media_path || "";
+      if (mediaSrc && mediaSrc.startsWith("http") && a.media_type === "image") mediaSrc = gdriveDirectUrl(mediaSrc, "image");
+      if (mediaSrc && mediaSrc.startsWith("http") && a.media_type === "video") mediaSrc = gdriveDirectUrl(mediaSrc, "video");
       let mediaHtml = "";
-      if (a.media_path && a.media_type === "image") {
-        mediaHtml = `<div style="margin-top:8px"><img src="${escapeHtml(a.media_path)}" alt="${escapeHtml(a.title)}" loading="lazy" decoding="async" style="max-width:100%;max-height:320px;border-radius:8px;border:1px solid var(--border)" /></div>`;
-      } else if (a.media_path && a.media_type === "video") {
-        mediaHtml = `<div style="margin-top:8px"><video src="${escapeHtml(a.media_path)}" controls preload="metadata" style="max-width:100%;max-height:340px;border-radius:8px;background:#000"></video></div>`;
+      if (mediaSrc && a.media_type === "image") {
+        mediaHtml = `<div style="margin-top:8px"><img src="${escapeHtml(mediaSrc)}" alt="${escapeHtml(a.title)}" loading="lazy" decoding="async" style="max-width:100%;max-height:320px;border-radius:8px;border:1px solid var(--border)" /></div>`;
+      } else if (mediaSrc && a.media_type === "video") {
+        mediaHtml = `<div style="margin-top:8px"><video src="${escapeHtml(mediaSrc)}" controls preload="metadata" style="max-width:100%;max-height:340px;border-radius:8px;background:#000"></video></div>`;
       }
       return `
         <div class="upcoming-row" style="align-items:flex-start">
@@ -350,6 +382,7 @@ function openAnnouncementModal(ann = null) {
 async function submitAnnouncement(e) {
   e.preventDefault();
   const id = document.getElementById("annId").value;
+  const cfg = await ensureGdriveCfg();
   const fd = new FormData();
   fd.append("title", document.getElementById("annTitle").value);
   fd.append("priority", document.getElementById("annPriority").value);
@@ -357,7 +390,17 @@ async function submitAnnouncement(e) {
   const rawMedia = document.getElementById("annMedia")?.files[0];
   if (rawMedia) {
     const mediaFile = rawMedia.type?.startsWith("image/") ? await compressImageFile(rawMedia, 1280, 0.8) : rawMedia;
-    fd.append("media", mediaFile);
+    let uploaded = false;
+    if (cfg.enabled && cfg.webapp_url) {
+      const gUrl = await uploadFileToGdrive(cfg.webapp_url, mediaFile, "Admin", "Pengumuman");
+      if (gUrl) {
+        fd.append("gdrive_url", gUrl);
+        fd.append("media_name", mediaFile.name);
+        fd.append("media_type", mediaFile.type?.startsWith("image/") ? "image" : (mediaFile.type?.startsWith("video/") ? "video" : ""));
+        uploaded = true;
+      }
+    }
+    if (!uploaded) fd.append("media", mediaFile);
   }
 
   try {
@@ -673,13 +716,21 @@ function openDocumentModal() {
 
 async function submitDocument(e) {
   e.preventDefault();
+  const cfg = await ensureGdriveCfg();
   const fd = new FormData();
   fd.append("title", document.getElementById("docTitle").value);
   fd.append("category", document.getElementById("docCategory").value);
   fd.append("gdrive_url", document.getElementById("docGdrive").value);
   fd.append("description", document.getElementById("docDesc").value);
   const file = document.getElementById("docFile").files[0];
-  if (file) fd.append("file", file);
+  if (file) {
+    let uploaded = false;
+    if (cfg.enabled && cfg.webapp_url) {
+      const gUrl = await uploadFileToGdrive(cfg.webapp_url, file, "Admin", "Dokumen");
+      if (gUrl) { fd.append("gdrive_url", gUrl); uploaded = true; }
+    }
+    if (!uploaded) fd.append("file", file);
+  }
 
   try {
     await api("/api/documents", { method: "POST", body: fd });
@@ -779,7 +830,7 @@ async function loadAssignments() {
         ? "Upload Foto Catatan"
         : a.task_type === "upload"
         ? "Kumpulkan Tugas"
-        : "Kerjakan & Kirim";
+        : "Lihat Tugas";
       return `
         <div class="item-card">
           <div>
@@ -1165,7 +1216,15 @@ async function submitAssignment(e) {
       fd.append("grading_mode", gradingMode);
       fd.append("questions_json", JSON.stringify(questions));
       const file = document.getElementById("taskFile").files[0];
-      if (file) fd.append("file", file);
+      if (file) {
+        const cfg = await ensureGdriveCfg();
+        let uploaded = false;
+        if (cfg.enabled && cfg.webapp_url) {
+          const gUrl = await uploadFileToGdrive(cfg.webapp_url, file, "Admin", "Tugas");
+          if (gUrl) { fd.append("gdrive_url", gUrl); uploaded = true; }
+        }
+        if (!uploaded) fd.append("file", file);
+      }
       await api("/api/assignments", { method: "POST", body: fd });
       showToast("Tugas baru berhasil diterbitkan.");
     }
@@ -1934,6 +1993,10 @@ function downloadGradeJpg() {
 }
 
 async function uploadFileToTeacherGdrive(webappUrl, file, studentName, studentClass) {
+  return uploadFileToGdrive(webappUrl, file, studentName || "", studentClass || "");
+}
+
+async function uploadFileToGdrive(webappUrl, file, label, extra) {
   const b64 = await new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => resolve(String(reader.result || "").split(",")[1] || "");
@@ -1947,12 +2010,31 @@ async function uploadFileToTeacherGdrive(webappUrl, file, studentName, studentCl
       filename: file.name,
       mimeType: file.type || "application/octet-stream",
       data: b64,
-      studentName,
-      studentClass,
+      studentName: label || "",
+      studentClass: extra || "",
     }),
   });
   const data = await res.json().catch(() => ({}));
   return data.url || "";
+}
+
+function gdriveFileId(url) {
+  const m = String(url || "").match(/\/d\/([a-zA-Z0-9_-]+)/);
+  return m ? m[1] : "";
+}
+function gdriveDirectUrl(url, kind) {
+  const id = gdriveFileId(url);
+  if (!id) return url;
+  if (kind === "image") return `https://lh3.googleusercontent.com/d/${id}`;
+  if (kind === "video") return `https://drive.google.com/file/d/${id}/preview`;
+  return url;
+}
+
+async function ensureGdriveCfg() {
+  if (!state.gdriveCfg) {
+    try { state.gdriveCfg = await api("/api/settings/gdrive"); } catch { state.gdriveCfg = { enabled: false, webapp_url: "" }; }
+  }
+  return state.gdriveCfg;
 }
 
 async function openGdriveSettingModal() {
@@ -2441,6 +2523,8 @@ async function loadSidangList() {
           <td>
             <div class="btn-group">
               ${r.pdf_path ? `<a class="btn btn-sm btn-primary" href="${escapeHtml(r.pdf_path)}" target="_blank" download="${escapeHtml(r.pdf_name || "")}">Download Materi</a>` : "-"}
+              ${r.gdrive_url ? `<a class="btn btn-sm btn-outline" href="${escapeHtml(r.gdrive_url)}" target="_blank" rel="noopener">Buka di GD</a>` : ""}
+              ${state.isAdmin && !r.gdrive_url ? `<button class="btn btn-sm btn-outline" onclick="uploadSidangToGdrive(${r.id})">Upload ke GD</button>` : ""}
               ${state.isAdmin ? `<button class="btn btn-sm btn-red" onclick="deleteSidang(${r.id})">Hapus</button>` : ""}
             </div>
           </td>
@@ -2461,6 +2545,16 @@ async function reviewSidang(id, decision) {
       body: JSON.stringify({ decision, admin_notes: notes }),
     });
     showToast(decision === "acc" ? "Sanggahan di-ACC! Materi resmi disetujui." : "Sanggahan ditolak.");
+    loadSidangList();
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
+async function uploadSidangToGdrive(id) {
+  try {
+    const res = await api(`/api/sidang/${id}/gdrive`, { method: "POST" });
+    showToast(res.already ? "Sudah ada di Google Drive." : "Berhasil diupload ke Google Drive.");
     loadSidangList();
   } catch (err) {
     showToast(err.message, true);
@@ -2515,7 +2609,8 @@ async function logoutAdmin() {
   state.submissionDetails = {};
   applyAuthUI();
   showToast("Anda telah keluar dari mode Admin.");
-  if (document.getElementById("tab-documents")?.classList.contains("active")) {
+  const adminOnlyViews = new Set(["buat-tugas", "tugas-aktif", "pengumpulan-tugas", "documents"]);
+  if (adminOnlyViews.has(state.activeTab) || document.getElementById("tab-documents")?.classList.contains("active")) {
     switchTab("dashboard");
   } else {
     switchTab(state.activeTab || "dashboard");
