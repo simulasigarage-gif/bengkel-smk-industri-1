@@ -803,7 +803,10 @@ tr:last-child td {
       <button class="nav-tab" data-tab="inventory">Inventaris Bengkel</button>
       <button class="nav-tab admin-only hidden" data-tab="documents">Dokumen Administrasi</button>
       <button class="nav-tab" data-tab="materials">Materi Belajar</button>
-      <button class="nav-tab" data-tab="assignments">Tugas &amp; Soal (GDrive / GForm)</button>
+      <button class="nav-tab student-only" data-tab="assignments">Tugas &amp; Soal (GDrive / GForm)</button>
+      <button class="nav-tab admin-only hidden" data-tab="buat-tugas">Buat Tugas</button>
+      <button class="nav-tab admin-only hidden" data-tab="tugas-aktif">Tugas Aktif</button>
+      <button class="nav-tab admin-only hidden" data-tab="pengumpulan-tugas">Pengumpulan Tugas</button>
     </div>
   </nav>
 
@@ -1197,19 +1200,27 @@ tr:last-child td {
     <section id="tab-assignments" class="tab-panel">
       <div class="section-head">
         <div>
-          <h2>Pemberian Soal &amp; Pengumpulan Tugas</h2>
+          <h2>Pemberian Soal</h2>
           <p class="muted">Terintegrasi dengan Google Drive, Google Form, upload file langsung, serta batas waktu jatuh tempo.</p>
-        </div>
-        <div class="btn-group">
-          <button class="btn btn-outline admin-only hidden" onclick="openGdriveSettingModal()">Upload ke Google Drive</button>
-          <button class="btn btn-outline admin-only hidden" onclick="openAiSettingModal()">Pengaturan AI Koreksi</button>
-          <button class="btn btn-amber admin-only hidden" onclick="openAssignmentModal()">+ Buat Tugas / Soal</button>
         </div>
       </div>
 
-      <div class="subtabs">
-        <button class="subtab active" data-subtab="task-list" onclick="switchSubtab('assignments', 'task-list', this)">Daftar Tugas &amp; Soal</button>
-        <button class="subtab" data-subtab="task-subs" onclick="switchSubtab('assignments', 'task-subs', this)">Rekap Pengumpulan &amp; Nilai</button>
+      <div class="subtabs student-only">
+        <button class="subtab admin-only hidden" data-subtab="task-create" onclick="switchSubtab('assignments', 'task-create', this)">Buat Tugas</button>
+        <button class="subtab active" data-subtab="task-list" onclick="switchSubtab('assignments', 'task-list', this)">Tugas Aktif</button>
+        <button class="subtab" data-subtab="task-subs" onclick="switchSubtab('assignments', 'task-subs', this)">Pengumpulan Tugas</button>
+      </div>
+
+      <div id="sub-task-create" class="subtab-panel admin-only hidden">
+        <div class="card mb-12">
+          <div class="card-header">
+            <div>
+              <h3>Buat Tugas / Soal Baru</h3>
+              <p class="muted" style="font-size:12.5px">Klik tombol di bawah untuk membuat tugas baru. Tugas yang sudah dibuat akan tampil di tab Tugas Aktif.</p>
+            </div>
+            <button class="btn btn-amber" onclick="openAssignmentModal()">+ Buat Tugas / Soal</button>
+          </div>
+        </div>
       </div>
 
       <div id="sub-task-list" class="subtab-panel active">
@@ -1223,7 +1234,7 @@ tr:last-child td {
             <button class="btn btn-primary" onclick="loadSubmissions()">Cek Tugas Saya</button>
           </div>
           <select id="adminSubClassFilter" class="admin-only hidden" onchange="loadSubmissions()">
-            <option value="">Semua Kelas TBSM</option>
+            <option value="">Semua Kelas</option>
             <option value="X TBSM 1">X TBSM 1</option>
             <option value="X TBSM 2">X TBSM 2</option>
             <option value="XI TBSM 1">XI TBSM 1</option>
@@ -1234,9 +1245,9 @@ tr:last-child td {
           <select id="adminSubTaskFilter" class="admin-only hidden" onchange="loadSubmissions()">
             <option value="">Semua Tugas</option>
           </select>
-          <button id="btnBulkDeleteSubs" class="btn btn-sm btn-red admin-only hidden" onclick="bulkDeleteSubmissions()" disabled>Hapus Terpilih (0)</button>
+          <button id="btnBulkDeleteSubs" class="btn btn-sm btn-red hidden" style="display:none" onclick="bulkDeleteSubmissions()" disabled>Hapus Terpilih (0)</button>
         </div>
-        <div id="adminClassSummary" class="badges mb-12 admin-only hidden"></div>
+        <div id="adminClassSummary" class="badges mb-12 hidden" style="display:none"></div>
         <div class="table-wrap">
           <table>
             <thead>
@@ -1825,6 +1836,6 @@ tr:last-child td {
     </div>
   </div>
 
-  <script src="/static/app.js?v=20261130b" defer></script>
+  <script src="/static/app.js?v=20261130d" defer></script>
 </body>
 </html>
