@@ -1036,6 +1036,7 @@ tr:last-child td {
           <p class="muted">Kelola data alat, mesin, bahan praktik, serta catatan peminjaman bengkel.</p>
         </div>
         <div class="btn-group">
+          <button class="btn btn-outline admin-only hidden" onclick="openInventoryImportModal()">Impor Data Barang</button>
           <button class="btn btn-amber admin-only hidden" onclick="openInventoryModal()">+ Tambah Barang</button>
           <button class="btn btn-primary admin-only hidden" onclick="openLoanModal()">+ Catat Peminjaman</button>
           <button class="btn btn-green admin-only hidden" onclick="openOpnameModal()">+ Catat Stock Opname</button>
@@ -1270,6 +1271,32 @@ tr:last-child td {
       </div>
     </section>
   </main>
+
+  <!-- MODAL IMPOR DATA BARANG -->
+  <div id="inventoryImportModal" class="modal hidden">
+    <div class="modal-card modal-sm">
+      <div class="modal-head">
+        <h3>Impor Data Barang (Excel / CSV)</h3>
+        <button class="close-btn" onclick="closeModal('inventoryImportModal')">&times;</button>
+      </div>
+      <form id="inventoryImportForm" onsubmit="submitInventoryImport(event)">
+        <p class="muted" style="font-size:13px;margin-bottom:10px">
+          Unduh template Excel terlebih dahulu, isi data barang, lalu unggah kembali file <code>.xlsx</code> atau <code>.csv</code>.
+        </p>
+        <div class="mb-12">
+          <a class="btn btn-outline btn-sm" href="/api/inventory/template" download>Download Template Excel (.xlsx)</a>
+        </div>
+        <div class="form-group">
+          <label>Pilih File Excel (.xlsx / .csv) *</label>
+          <input type="file" id="invImportFile" accept=".xlsx,.csv" required />
+        </div>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-outline" onclick="closeModal('inventoryImportModal')">Batal</button>
+          <button type="submit" class="btn btn-amber">Impor Sekarang</button>
+        </div>
+      </form>
+    </div>
+  </div>
 
   <!-- MODAL TAMBAH SISWA -->
   <div id="studentModal" class="modal hidden">
