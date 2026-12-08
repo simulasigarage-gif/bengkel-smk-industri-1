@@ -721,6 +721,27 @@ tr:last-child td {
     top: 0 !important;
     width: 100% !important;
   }
+  body.printing-contest * {
+    visibility: hidden !important;
+  }
+  body.printing-contest #contestRecapModal,
+  body.printing-contest #contestRecapCard,
+  body.printing-contest #contestRecapCard * {
+    visibility: visible !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+  body.printing-contest #contestRecapModal {
+    position: absolute !important;
+    inset: 0 !important;
+    background: #fff !important;
+    padding: 0 !important;
+  }
+  body.printing-contest #contestRecapModal .modal-card {
+    box-shadow: none !important;
+    max-width: 100% !important;
+    padding: 0 !important;
+  }
 }
 
 .print-only-header {
@@ -728,7 +749,8 @@ tr:last-child td {
 }
 
 @media print {
-  body.printing-students .print-only-header {
+  body.printing-students .print-only-header,
+  body.printing-contest .print-only-header {
     display: block !important;
   }
   body.printing-sidang-report * {
@@ -800,6 +822,7 @@ tr:last-child td {
       <button class="nav-tab active" data-tab="dashboard">Dashboard</button>
       <button class="nav-tab" data-tab="students">Data Siswa</button>
       <button class="nav-tab" data-tab="sidang">Sidang Komprehensif</button>
+      <button class="nav-tab" data-tab="contest">Penilaian Kontes</button>
       <button class="nav-tab" data-tab="inventory">Inventaris Bengkel</button>
       <button class="nav-tab admin-only hidden" data-tab="documents">Dokumen Administrasi</button>
       <button class="nav-tab" data-tab="materials">Materi Belajar</button>
@@ -1023,6 +1046,64 @@ tr:last-child td {
               </tr>
             </thead>
             <tbody id="sidangListBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- PENILAIAN KONTES -->
+    <section id="tab-contest" class="tab-panel">
+      <div class="section-head">
+        <div>
+          <h2>Penilaian Kontes Modifikasi</h2>
+          <p class="muted">Klasemen dan penilaian peserta kontes untuk 4 kelas: <strong>Standar Proper</strong>, <strong>Racing Spec</strong>, <strong>Custom Fest</strong>, dan <strong>Classic</strong>.</p>
+        </div>
+        <div class="btn-group admin-only hidden">
+          <button class="btn btn-outline" onclick="openContestRubricModal()">Atur Rubrik Penilaian</button>
+          <button class="btn btn-amber" onclick="openContestEntryModal()">+ Tambah Peserta</button>
+        </div>
+      </div>
+
+      <div class="subtabs" id="contestClassTabs">
+        <button class="subtab active" data-contest-class="" onclick="selectContestClass('', this)">Semua Kelas</button>
+        <button class="subtab" data-contest-class="Standar Proper" onclick="selectContestClass('Standar Proper', this)">1. Standar Proper</button>
+        <button class="subtab" data-contest-class="Racing Spec" onclick="selectContestClass('Racing Spec', this)">2. Racing Spec</button>
+        <button class="subtab" data-contest-class="Custom Fest" onclick="selectContestClass('Custom Fest', this)">3. Custom Fest</button>
+        <button class="subtab" data-contest-class="Classic" onclick="selectContestClass('Classic', this)">4. Classic</button>
+      </div>
+
+      <div id="contestRubricNotice" class="banner-info hidden" style="background:#fef3c7;border-color:#fcd34d;color:#92400e"></div>
+      <div id="contestClassInfo" class="card mb-12 hidden" style="border-left:4px solid var(--amber-500)"></div>
+
+      <div class="toolbar">
+        <input type="text" id="contestSearchInput" placeholder="Cari No. Peserta, Nama Peserta / Tim, atau Motor..." style="min-width:260px;flex:1" oninput="debouncedSearch('contest', loadContest)" />
+        <button type="button" class="btn btn-outline" onclick="loadContest()">Muat Ulang</button>
+        <button type="button" class="btn btn-outline" onclick="openContestRecapModal()">Preview / Download PDF</button>
+        <button type="button" class="btn btn-primary" onclick="downloadContestExcel()">Download Rekap Excel</button>
+      </div>
+
+      <div id="contestPrintArea">
+        <div id="contestPrintHeader" class="print-only-header" style="margin-bottom:12px">
+          <h3 style="margin:0">REKAP PENILAIAN KONTES MODIFIKASI (TERTINGGI — TERENDAH)</h3>
+          <p id="contestPrintClassLabel" class="muted" style="margin:2px 0 0 0"></p>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th style="width:70px">Peringkat</th>
+                <th>No. Peserta</th>
+                <th>Nama Peserta / Tim</th>
+                <th>Unit / Motor</th>
+                <th>Kelas Kontes</th>
+                <th>Skor Akhir &amp; Rincian</th>
+                <th>Catatan Juri</th>
+                <th class="admin-only hidden">Aksi</th>
+              </tr>
+            </thead>
+            <tbody id="contestTableBody">
+              <tr><td colspan="8" class="muted">Memuat data kontes...</td></tr>
+            </tbody>
           </table>
         </div>
       </div>
@@ -1863,6 +1944,150 @@ tr:last-child td {
     </div>
   </div>
 
-  <script src="/static/app.js?v=20261201a" defer></script>
+  <!-- MODAL TAMBAH / EDIT PESERTA KONTES -->
+  <div id="contestEntryModal" class="modal hidden">
+    <div class="modal-card modal-sm">
+      <div class="modal-head">
+        <h3 id="contestEntryModalTitle">Tambah Peserta Kontes</h3>
+        <button class="close-btn" onclick="closeModal('contestEntryModal')">&times;</button>
+      </div>
+      <form id="contestEntryForm" onsubmit="saveContestEntry(event)">
+        <input type="hidden" id="contestEntryId" />
+        <div class="form-group">
+          <label>No. Peserta</label>
+          <input type="text" id="contestParticipantNo" placeholder="Contoh: 001" />
+        </div>
+        <div class="form-group">
+          <label>Nama Peserta / Tim *</label>
+          <input type="text" id="contestParticipantName" required placeholder="Nama peserta atau tim" />
+        </div>
+        <div class="form-group">
+          <label>Unit / Nama Motor</label>
+          <input type="text" id="contestVehicleName" placeholder="Contoh: Honda Beat 2022 / RX-King" />
+        </div>
+        <div class="form-group">
+          <label>Kelas Kontes *</label>
+          <select id="contestClassSelect" required>
+            <option value="Standar Proper">1. Standar Proper</option>
+            <option value="Racing Spec">2. Racing Spec</option>
+            <option value="Custom Fest">3. Custom Fest</option>
+            <option value="Classic">4. Classic</option>
+          </select>
+        </div>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-outline" onclick="closeModal('contestEntryModal')">Batal</button>
+          <button type="submit" class="btn btn-primary">Simpan Peserta</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL INPUT NILAI KONTES -->
+  <div id="contestScoreModal" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3>Input Nilai Juri Kontes</h3>
+        <button class="close-btn" onclick="closeModal('contestScoreModal')">&times;</button>
+      </div>
+      <form id="contestScoreForm" onsubmit="saveContestScore(event)">
+        <input type="hidden" id="contestScoreEntryId" />
+        <div id="contestScoreParticipantInfo" class="banner-info" style="margin-bottom:12px"></div>
+        <div id="contestScoreFields"></div>
+        <div class="form-group" style="margin-top:10px">
+          <label>Catatan Juri (opsional)</label>
+          <textarea id="contestJudgeNotes" rows="2" placeholder="Komentar atau catatan penilaian juri..."></textarea>
+        </div>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-outline" onclick="closeModal('contestScoreModal')">Batal</button>
+          <button type="submit" class="btn btn-primary">Simpan Nilai</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL ATUR RUBRIK PENILAIAN KONTES -->
+  <div id="contestRubricModal" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3>Atur Rubrik Penilaian Kontes</h3>
+        <button class="close-btn" onclick="closeModal('contestRubricModal')">&times;</button>
+      </div>
+      <p class="muted" style="font-size:13px;margin-bottom:12px">
+        Tambahkan kriteria penilaian sesuai rubrik Anda. Skor akhir peserta otomatis dihitung dari persentase total nilai terhadap skor maksimal kriteria yang berlaku.
+      </p>
+      <form id="contestRubricForm" onsubmit="saveContestRubric(event)" style="background:#f8fafc;border:1px solid var(--border);border-radius:10px;padding:12px;margin-bottom:14px">
+        <input type="hidden" id="contestRubricId" />
+        <div class="form-row">
+          <div class="form-group" style="flex:2">
+            <label>Nama Kriteria Penilaian *</label>
+            <input type="text" id="rubricCriterionName" required placeholder="Contoh: Kerapihan & Kebersihan" />
+          </div>
+          <div class="form-group">
+            <label>Skor Maksimal *</label>
+            <input type="number" id="rubricMaxScore" min="1" step="0.5" value="25" required />
+          </div>
+        </div>
+        <div class="form-row">
+          <div class="form-group">
+            <label>Berlaku untuk Kelas</label>
+            <select id="rubricClassSelect">
+              <option value="ALL">Semua Kelas</option>
+              <option value="Standar Proper">1. Standar Proper</option>
+              <option value="Racing Spec">2. Racing Spec</option>
+              <option value="Custom Fest">3. Custom Fest</option>
+              <option value="Classic">4. Classic</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label>Urutan Tampil</label>
+            <input type="number" id="rubricSortOrder" value="0" />
+          </div>
+        </div>
+        <div class="form-group">
+          <label>Deskripsi / Indikator Penilaian (opsional)</label>
+          <textarea id="rubricDescription" rows="2" placeholder="Detail indikator yang dinilai juri..."></textarea>
+        </div>
+        <div class="btn-group">
+          <button type="submit" class="btn btn-primary btn-sm" id="rubricSubmitBtn">+ Tambah Kriteria</button>
+          <button type="button" class="btn btn-outline btn-sm hidden" id="rubricCancelEditBtn" onclick="resetContestRubricForm()">Batal Edit</button>
+        </div>
+      </form>
+      <div class="table-wrap" style="max-height:280px;overflow-y:auto">
+        <table>
+          <thead>
+            <tr>
+              <th>Kriteria</th>
+              <th>Kelas</th>
+              <th>Skor Maks</th>
+              <th>Aksi</th>
+            </tr>
+          </thead>
+          <tbody id="contestRubricTableBody">
+            <tr><td colspan="4" class="muted">Belum ada kriteria rubrik.</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-outline" onclick="closeModal('contestRubricModal')">Tutup</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL PREVIEW REKAP PENILAIAN KONTES (PDF) -->
+  <div id="contestRecapModal" class="modal hidden">
+    <div class="modal-card" style="max-width:900px">
+      <div class="modal-head no-print">
+        <h3>Preview Rekap Penilaian Kontes (Tertinggi → Terendah)</h3>
+        <button class="close-btn" onclick="closeModal('contestRecapModal')">&times;</button>
+      </div>
+      <div id="contestRecapCard" class="grade-report-card" style="background:#fff;padding:16px;border:1px solid var(--border);border-radius:10px"></div>
+      <div class="modal-actions no-print">
+        <button type="button" class="btn btn-outline" onclick="closeModal('contestRecapModal')">Tutup</button>
+        <button type="button" class="btn btn-primary" onclick="printContestRecapPdf()">Cetak / Simpan PDF</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/app.js?v=20261208d" defer></script>
 </body>
 </html>

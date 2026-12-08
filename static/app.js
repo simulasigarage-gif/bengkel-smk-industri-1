@@ -8,6 +8,9 @@ const state = {
   submissionDetails: {},
   classRosterCache: {},
   gdriveCfg: null,
+  contestRubrics: [],
+  contestEntries: [],
+  contestClassFilter: "",
 };
 
 const _debounceTimers = {};
@@ -231,6 +234,7 @@ function switchTab(tabName) {
   if (tabName === "dashboard") loadDashboard();
   if (tabName === "students") loadStudents();
   if (tabName === "sidang") loadSidangList();
+  if (tabName === "contest") loadContest();
   if (tabName === "inventory") {
     const activeSub = document.querySelector("#tab-inventory .subtab.active")?.dataset.subtab || "inv-items";
     if (activeSub === "inv-loans") loadLoans();
@@ -2651,3 +2655,455 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   await initBootstrap();
 });
+
+// --- PENILAIAN KONTES ---
+function selectContestClass(className, btn) {
+  state.contestClassFilter = className;
+  document.querySelectorAll("#contestClassTabs .subtab").forEach((b) => {
+    b.classList.toggle("active", b === btn);
+  });
+  loadContest();
+}
+
+async function loadContest() {
+  const params = new URLSearchParams();
+  if (state.contestClassFilter) params.set("class", state.contestClassFilter);
+  const search = (document.getElementById("contestSearchInput")?.value || "").trim();
+  if (search) params.set("search", search);
+  try {
+    const data = await api(`/api/contest?${params.toString()}`);
+    state.contestRubrics = data.rubrics || [];
+    state.contestEntries = data.entries || [];
+    renderContestNotice();
+    renderContestClassInfo();
+    renderContestTable();
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
+const CONTEST_CLASS_META = {
+  "Standar Proper": {
+    subtitle: "Daily Use / Harian Rapi",
+    focus: "Kerapian Pemasangan Part Bolt-On, Kelaikan Lalu Lintas, & Estetika Harian",
+  },
+  "Racing Spec": {
+    subtitle: "Road Race & Drag Bike Spec",
+    focus: "Presisi Rakitan Mesin Balap, Keamanan Rangka, & Kebersihan Area Terbuka",
+  },
+  "Custom Fest": {
+    subtitle: "Kustom Kulture & Radical Bodywork",
+    focus: "Kualitas Fabrikasi/Las, Proporsi Rangka-Bodi, & Kerapian Kelistrikan",
+  },
+  "Classic": {
+    subtitle: "Classic & Restoration (Motor Tua / Retro Original)",
+    focus: "Tingkat Orisinalitas Komponen, Kualitas Restorasi, & Kehalusan Mesin",
+  },
+};
+
+function renderContestClassInfo() {
+  const box = document.getElementById("contestClassInfo");
+  if (!box) return;
+  const cls = state.contestClassFilter;
+  if (!cls || !CONTEST_CLASS_META[cls]) {
+    box.classList.add("hidden");
+    box.innerHTML = "";
+    return;
+  }
+  const meta = CONTEST_CLASS_META[cls];
+  const rubrics = state.contestRubrics.filter(
+    (r) => r.class_name === "ALL" || r.class_name === cls
+  );
+  const rubricHtml = rubrics.length
+    ? `<ol style="margin:8px 0 0 18px;padding:0;font-size:13px;line-height:1.55">
+        ${rubrics
+          .map(
+            (r) =>
+              `<li style="margin-bottom:4px"><strong>${escapeHtml(r.criterion_name)} (${r.max_score}%)</strong>${r.description ? `: <span class="muted">${escapeHtml(r.description)}</span>` : ""}</li>`
+          )
+          .join("")}
+      </ol>`
+    : '<p class="muted" style="margin:6px 0 0 0;font-size:13px">Belum ada kriteria rubrik untuk kelas ini.</p>';
+
+  box.innerHTML = `
+    <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap">
+      <div>
+        <h3 style="margin:0 0 4px 0">Kelas ${escapeHtml(cls)} <span class="muted" style="font-weight:500;font-size:14px">(${escapeHtml(meta.subtitle)})</span></h3>
+        <p style="margin:0;font-size:13.5px"><strong>Fokus Utama:</strong> <em>${escapeHtml(meta.focus)}</em></p>
+      </div>
+    </div>
+    ${rubricHtml}
+  `;
+  box.classList.remove("hidden");
+}
+
+function renderContestNotice() {
+  const notice = document.getElementById("contestRubricNotice");
+  if (!notice) return;
+  if (state.isAdmin && state.contestRubrics.length === 0) {
+    notice.innerHTML =
+      'Belum ada rubrik penilaian yang diatur. Klik <strong>Atur Rubrik Penilaian</strong> untuk menambahkan kriteria sesuai rubrik Anda (atau langsung beri skor manual 0–100 pada peserta).';
+    notice.classList.remove("hidden");
+  } else {
+    notice.classList.add("hidden");
+  }
+}
+
+function renderContestTable() {
+  const tbody = document.getElementById("contestTableBody");
+  if (!tbody) return;
+  if (!state.contestEntries.length) {
+    const colSpan = state.isAdmin ? 8 : 7;
+    tbody.innerHTML = `<tr><td colspan="${colSpan}" class="muted">Belum ada peserta kontes${state.contestClassFilter ? ` pada kelas ${escapeHtml(state.contestClassFilter)}` : ""}.</td></tr>`;
+    return;
+  }
+
+  tbody.innerHTML = state.contestEntries
+    .map((entry, idx) => {
+      const rank = idx + 1;
+      const rankBadge =
+        rank === 1 && entry.scored_at
+          ? '<span class="badge badge-amber">#1</span>'
+          : rank === 2 && entry.scored_at
+          ? '<span class="badge badge-blue">#2</span>'
+          : rank === 3 && entry.scored_at
+          ? '<span class="badge badge-green">#3</span>'
+          : `<span class="muted">#${rank}</span>`;
+
+      const clsRubrics = state.contestRubrics.filter(
+        (r) => r.class_name === "ALL" || r.class_name === entry.contest_class
+      );
+      const scoresMap = entry.scores || {};
+      const detailParts = clsRubrics
+        .filter((r) => scoresMap[String(r.id)] !== undefined && scoresMap[String(r.id)] !== null)
+        .map((r) => `${escapeHtml(r.criterion_name)}: <strong>${scoresMap[String(r.id)]}</strong>/${r.max_score}`);
+      const detailHtml = detailParts.length
+        ? `<div class="muted" style="font-size:11.5px;margin-top:3px;line-height:1.4">${detailParts.join(" &bull; ")}</div>`
+        : "";
+
+      const scoreText = entry.scored_at
+        ? `<strong>${Number(entry.final_score).toFixed(2)}</strong>${entry.max_total_score ? ` <span class="muted" style="font-size:12px">(${entry.total_score}/${entry.max_total_score})</span>` : ""}${detailHtml}`
+        : '<span class="badge badge-gray">Belum Dinilai</span>';
+
+      return `
+        <tr>
+          <td>${rankBadge}</td>
+          <td><strong>${escapeHtml(entry.participant_no || "-")}</strong></td>
+          <td>${escapeHtml(entry.participant_name)}</td>
+          <td>${escapeHtml(entry.vehicle_name || "-")}</td>
+          <td><span class="badge badge-blue">${escapeHtml(entry.contest_class)}</span></td>
+          <td>${scoreText}</td>
+          <td>${escapeHtml(entry.judge_notes || "-")}</td>
+          <td class="admin-only ${state.isAdmin ? "" : "hidden"}">
+            <div class="btn-group">
+              <button class="btn btn-sm btn-primary" onclick="openContestScoreModal(${entry.id})">Beri Nilai</button>
+              <button class="btn btn-sm btn-outline" onclick="openContestEntryModal(${entry.id})">Edit</button>
+              <button class="btn btn-sm btn-red" onclick="deleteContestEntry(${entry.id})">Hapus</button>
+            </div>
+          </td>
+        </tr>
+      `;
+    })
+    .join("");
+}
+
+function openContestEntryModal(entryId = null) {
+  const form = document.getElementById("contestEntryForm");
+  form.reset();
+  document.getElementById("contestEntryId").value = "";
+  document.getElementById("contestEntryModalTitle").textContent = "Tambah Peserta Kontes";
+  if (state.contestClassFilter) {
+    document.getElementById("contestClassSelect").value = state.contestClassFilter;
+  }
+  if (entryId) {
+    const entry = state.contestEntries.find((e) => e.id === entryId);
+    if (!entry) return;
+    document.getElementById("contestEntryModalTitle").textContent = "Edit Peserta Kontes";
+    document.getElementById("contestEntryId").value = entry.id;
+    document.getElementById("contestParticipantNo").value = entry.participant_no || "";
+    document.getElementById("contestParticipantName").value = entry.participant_name || "";
+    document.getElementById("contestVehicleName").value = entry.vehicle_name || "";
+    document.getElementById("contestClassSelect").value = entry.contest_class;
+  }
+  openModal("contestEntryModal");
+}
+
+async function saveContestEntry(event) {
+  event.preventDefault();
+  const entryId = document.getElementById("contestEntryId").value;
+  const payload = {
+    participant_no: document.getElementById("contestParticipantNo").value.trim(),
+    participant_name: document.getElementById("contestParticipantName").value.trim(),
+    vehicle_name: document.getElementById("contestVehicleName").value.trim(),
+    contest_class: document.getElementById("contestClassSelect").value,
+  };
+  try {
+    if (entryId) {
+      await api(`/api/contest/entries/${entryId}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      showToast("Data peserta kontes diperbarui.");
+    } else {
+      await api("/api/contest/entries", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      showToast("Peserta kontes berhasil ditambahkan.");
+    }
+    closeModal("contestEntryModal");
+    await loadContest();
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
+async function deleteContestEntry(entryId) {
+  if (!confirm("Hapus peserta kontes ini?")) return;
+  try {
+    await api(`/api/contest/entries/${entryId}`, { method: "DELETE" });
+    showToast("Peserta kontes dihapus.");
+    await loadContest();
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
+function openContestScoreModal(entryId) {
+  const entry = state.contestEntries.find((e) => e.id === entryId);
+  if (!entry) return;
+  document.getElementById("contestScoreEntryId").value = entry.id;
+  document.getElementById("contestScoreParticipantInfo").innerHTML =
+    `<strong>${escapeHtml(entry.participant_no ? `#${entry.participant_no} - ` : "")}${escapeHtml(entry.participant_name)}</strong> (${escapeHtml(entry.contest_class)})${entry.vehicle_name ? ` — ${escapeHtml(entry.vehicle_name)}` : ""}`;
+  document.getElementById("contestJudgeNotes").value = entry.judge_notes || "";
+
+  const rubrics = state.contestRubrics.filter(
+    (r) => r.class_name === "ALL" || r.class_name === entry.contest_class
+  );
+  const fieldsEl = document.getElementById("contestScoreFields");
+  if (rubrics.length) {
+    const scores = entry.scores || {};
+    fieldsEl.innerHTML = rubrics
+      .map((r) => {
+        const val = scores[String(r.id)] ?? "";
+        return `
+          <div class="form-group">
+            <label>${escapeHtml(r.criterion_name)} <span class="muted">(Maks: ${r.max_score})</span></label>
+            ${r.description ? `<p class="muted" style="font-size:12px;margin:2px 0 6px 0;line-height:1.45">${escapeHtml(r.description)}</p>` : ""}
+            <input type="number" class="contest-rubric-input" data-rubric-id="${r.id}" min="0" max="${r.max_score}" step="0.5" value="${val}" required placeholder="0 - ${r.max_score}" />
+          </div>
+        `;
+      })
+      .join("");
+  } else {
+    fieldsEl.innerHTML = `
+      <div class="form-group">
+        <label>Skor Manual (0 - 100) <span class="muted">(Rubrik belum diatur)</span></label>
+        <input type="number" id="contestManualScore" min="0" max="100" step="0.5" value="${entry.scored_at ? entry.final_score : ""}" required placeholder="0 - 100" />
+      </div>
+    `;
+  }
+  openModal("contestScoreModal");
+}
+
+async function saveContestScore(event) {
+  event.preventDefault();
+  const entryId = document.getElementById("contestScoreEntryId").value;
+  const rubricInputs = document.querySelectorAll(".contest-rubric-input");
+  const payload = {
+    judge_notes: document.getElementById("contestJudgeNotes").value.trim(),
+    scores: {},
+  };
+  if (rubricInputs.length) {
+    rubricInputs.forEach((inp) => {
+      payload.scores[inp.dataset.rubricId] = Number(inp.value || 0);
+    });
+  } else {
+    payload.manual_score = Number(document.getElementById("contestManualScore")?.value || 0);
+  }
+  try {
+    await api(`/api/contest/entries/${entryId}/score`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    showToast("Nilai kontes berhasil disimpan.");
+    closeModal("contestScoreModal");
+    await loadContest();
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
+function openContestRubricModal() {
+  resetContestRubricForm();
+  renderContestRubricTable();
+  openModal("contestRubricModal");
+}
+
+function resetContestRubricForm() {
+  document.getElementById("contestRubricForm").reset();
+  document.getElementById("contestRubricId").value = "";
+  document.getElementById("rubricMaxScore").value = "25";
+  document.getElementById("rubricSortOrder").value = "0";
+  document.getElementById("rubricSubmitBtn").textContent = "+ Tambah Kriteria";
+  document.getElementById("rubricCancelEditBtn").classList.add("hidden");
+}
+
+function renderContestRubricTable() {
+  const tbody = document.getElementById("contestRubricTableBody");
+  if (!tbody) return;
+  if (!state.contestRubrics.length) {
+    tbody.innerHTML = '<tr><td colspan="4" class="muted">Belum ada kriteria rubrik.</td></tr>';
+    return;
+  }
+  tbody.innerHTML = state.contestRubrics
+    .map(
+      (r) => `
+      <tr>
+        <td><strong>${escapeHtml(r.criterion_name)}</strong></td>
+        <td>${r.class_name === "ALL" ? "Semua Kelas" : escapeHtml(r.class_name)}</td>
+        <td>${r.max_score}</td>
+        <td>
+          <div class="btn-group">
+            <button type="button" class="btn btn-sm btn-outline" onclick="editContestRubric(${r.id})">Edit</button>
+            <button type="button" class="btn btn-sm btn-red" onclick="deleteContestRubric(${r.id})">Hapus</button>
+          </div>
+        </td>
+      </tr>
+    `
+    )
+    .join("");
+}
+
+function editContestRubric(rubricId) {
+  const r = state.contestRubrics.find((item) => item.id === rubricId);
+  if (!r) return;
+  document.getElementById("contestRubricId").value = r.id;
+  document.getElementById("rubricCriterionName").value = r.criterion_name;
+  document.getElementById("rubricDescription").value = r.description || "";
+  document.getElementById("rubricMaxScore").value = r.max_score;
+  document.getElementById("rubricClassSelect").value = r.class_name || "ALL";
+  document.getElementById("rubricSortOrder").value = r.sort_order ?? 0;
+  document.getElementById("rubricSubmitBtn").textContent = "Simpan Perubahan";
+  document.getElementById("rubricCancelEditBtn").classList.remove("hidden");
+}
+
+async function saveContestRubric(event) {
+  event.preventDefault();
+  const rubricId = document.getElementById("contestRubricId").value;
+  const payload = {
+    criterion_name: document.getElementById("rubricCriterionName").value.trim(),
+    description: document.getElementById("rubricDescription").value.trim(),
+    max_score: Number(document.getElementById("rubricMaxScore").value || 0),
+    class_name: document.getElementById("rubricClassSelect").value,
+    sort_order: Number(document.getElementById("rubricSortOrder").value || 0),
+  };
+  try {
+    if (rubricId) {
+      await api(`/api/contest/rubrics/${rubricId}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      showToast("Kriteria rubrik diperbarui.");
+    } else {
+      await api("/api/contest/rubrics", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      showToast("Kriteria rubrik ditambahkan.");
+    }
+    resetContestRubricForm();
+    await loadContest();
+    renderContestRubricTable();
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
+async function deleteContestRubric(rubricId) {
+  if (!confirm("Hapus kriteria rubrik ini? Nilai peserta akan dihitung ulang.")) return;
+  try {
+    await api(`/api/contest/rubrics/${rubricId}`, { method: "DELETE" });
+    showToast("Kriteria rubrik dihapus.");
+    await loadContest();
+    renderContestRubricTable();
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
+function openContestRecapModal() {
+  const clsLabel = state.contestClassFilter ? `Kelas: ${state.contestClassFilter}` : "Semua Kelas";
+  const rowsHtml = state.contestEntries.length
+    ? state.contestEntries
+        .map((entry, idx) => {
+          const rank = idx + 1;
+          const clsRubrics = state.contestRubrics.filter(
+            (r) => r.class_name === "ALL" || r.class_name === entry.contest_class
+          );
+          const scoresMap = entry.scores || {};
+          const detailParts = clsRubrics
+            .filter((r) => scoresMap[String(r.id)] !== undefined && scoresMap[String(r.id)] !== null)
+            .map((r) => `${escapeHtml(r.criterion_name)}: ${scoresMap[String(r.id)]}/${r.max_score}`);
+          const scoreDisplay = entry.scored_at
+            ? `<strong>${Number(entry.final_score).toFixed(2)}</strong>`
+            : "Belum Dinilai";
+          return `
+            <tr>
+              <td style="text-align:center;font-weight:700">#${rank}</td>
+              <td>${escapeHtml(entry.participant_no || "-")}</td>
+              <td><strong>${escapeHtml(entry.participant_name)}</strong></td>
+              <td>${escapeHtml(entry.vehicle_name || "-")}</td>
+              <td>${escapeHtml(entry.contest_class)}</td>
+              <td style="font-size:12px">${detailParts.length ? detailParts.join(" • ") : "-"}</td>
+              <td style="text-align:right">${scoreDisplay}</td>
+              <td>${escapeHtml(entry.judge_notes || "-")}</td>
+            </tr>
+          `;
+        })
+        .join("")
+    : '<tr><td colspan="8" class="muted" style="text-align:center">Belum ada peserta kontes.</td></tr>';
+
+  document.getElementById("contestRecapCard").innerHTML = `
+    <div style="border-bottom:2px solid #0b162c;padding-bottom:10px;margin-bottom:12px">
+      <h3 style="margin:0;color:#0b162c">SMK INDUSTRI NASIONAL 1 — REKAP PENILAIAN KONTES MODIFIKASI</h3>
+      <p class="muted" style="margin:4px 0 0 0;font-size:13px">${escapeHtml(clsLabel)} &bull; Urutan Tertinggi ke Terendah &bull; Dicetak pada ${escapeHtml(new Date().toLocaleString("id-ID"))}</p>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th style="width:55px;text-align:center">Rank</th>
+            <th>No.</th>
+            <th>Peserta / Tim</th>
+            <th>Unit / Motor</th>
+            <th>Kelas</th>
+            <th>Rincian Nilai</th>
+            <th style="text-align:right">Skor Akhir</th>
+            <th>Catatan Juri</th>
+          </tr>
+        </thead>
+        <tbody>${rowsHtml}</tbody>
+      </table>
+    </div>
+  `;
+  openModal("contestRecapModal");
+}
+
+function printContestRecapPdf() {
+  document.body.classList.add("printing-contest");
+  window.print();
+  setTimeout(() => document.body.classList.remove("printing-contest"), 500);
+}
+
+function downloadContestExcel() {
+  const params = new URLSearchParams();
+  if (state.contestClassFilter) params.set("class", state.contestClassFilter);
+  const qs = params.toString();
+  window.location.href = `/api/contest/export${qs ? `?${qs}` : ""}`;
+}
