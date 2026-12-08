@@ -310,6 +310,31 @@ def init_db() -> None:
                 created_at TEXT NOT NULL,
                 reviewed_at TEXT
             );
+
+            CREATE TABLE IF NOT EXISTS contest_rubrics (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                class_name TEXT NOT NULL DEFAULT 'ALL',
+                criterion_name TEXT NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                max_score REAL NOT NULL DEFAULT 100,
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS contest_entries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                participant_no TEXT NOT NULL DEFAULT '',
+                participant_name TEXT NOT NULL,
+                vehicle_name TEXT NOT NULL DEFAULT '',
+                contest_class TEXT NOT NULL,
+                scores_json TEXT NOT NULL DEFAULT '{}',
+                total_score REAL NOT NULL DEFAULT 0,
+                max_total_score REAL NOT NULL DEFAULT 0,
+                final_score REAL NOT NULL DEFAULT 0,
+                judge_notes TEXT NOT NULL DEFAULT '',
+                scored_at TEXT,
+                created_at TEXT NOT NULL
+            );
             CREATE INDEX IF NOT EXISTS idx_submissions_assignment ON submissions(assignment_id);
             CREATE INDEX IF NOT EXISTS idx_submissions_class ON submissions(student_class);
             CREATE INDEX IF NOT EXISTS idx_submissions_class_assign ON submissions(student_class, assignment_id);
@@ -317,6 +342,7 @@ def init_db() -> None:
             CREATE INDEX IF NOT EXISTS idx_students_class ON students(class_name);
             CREATE INDEX IF NOT EXISTS idx_students_class_absent ON students(class_name, absent_no, name);
             CREATE INDEX IF NOT EXISTS idx_sidang_status ON sidang_submissions(status);
+            CREATE INDEX IF NOT EXISTS idx_contest_class ON contest_entries(contest_class);
             """
         )
 
@@ -333,6 +359,7 @@ def init_db() -> None:
             "ALTER TABLE announcements ADD COLUMN media_type TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE announcements ADD COLUMN gdrive_url TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE sidang_submissions ADD COLUMN gdrive_url TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE contest_rubrics ADD COLUMN description TEXT NOT NULL DEFAULT ''",
         ]:
             try:
                 conn.execute(alter_sql)
@@ -344,6 +371,36 @@ def init_db() -> None:
             conn.execute(
                 "INSERT INTO admins (username, password_hash, full_name, created_at) VALUES (?, ?, ?, ?)",
                 (ADMIN_USERNAME, hash_password(ADMIN_PASSWORD), "Kepala Bengkel / Admin", now_iso()),
+            )
+
+        rubric_count = conn.execute("SELECT COUNT(*) FROM contest_rubrics").fetchone()[0]
+        if rubric_count == 0:
+            default_rubrics = [
+                # 1. Standar Proper
+                ("Standar Proper", "Kerapian & Presisi Pemasangan Part", "Kualitas cat ulang (repaint), presisi pemasangan part aftermarket (bolt-on, pelek CNC/palang, kaliper, cakram), serta kerapian coakan bodi apabila ada bagian bodi yang disesuaikan khusus untuk pemasangan aksesori estetika.", 30, 1),
+                ("Standar Proper", "Kelengkapan & Fungsi Lalu Lintas", "Seluruh fitur wajib jalan raya menyala dan berfungsi normal (lampu utama dekat/jauh, sein depan-belakang, lampu rem, klakson), terpasang sepasang spion (kiri-kanan), serta pelat nomor belakang.", 30, 2),
+                ("Standar Proper", "Kebersihan & Detailing", "Kebersihan menyeluruh dari bodi, baut stainless/titanium (Probolt), area CVT/rantai, kolong sepatbor, hingga blok mesin.", 25, 3),
+                ("Standar Proper", "Keserasian Konsep & Proporsi Ban", "Harmonisasi kombinasi warna, cover karbon, dan proporsi ukuran ban (up size atau down size yang tetap wajar dan aman harian, bukan ban cacing) serta suara knalpot yang halus.", 15, 4),
+                # 2. Racing Spec
+                ("Racing Spec", "Kerapian & Presisi Rakitan Mesin/Wiring", "Tata letak sistem bahan bakar dan udara (downdraft, karburator besar/open filter), jalur selang (oil cooler, hawa, bensin), kabel pengapian (total loss/racing), serta area mesin yang kering bebas rembesan oli maupun bahan bakar.", 30, 1),
+                ("Racing Spec", "Konstruksi Rangka, Kaki-Kaki, & Pengereman", "Kekuatan dan kerapian sambungan las atau potongan rangka (drag trondol), kelurusan roda dan swing arm aluminium, fungsi suspensi, serta minimal satu sistem pengereman (depan atau belakang) yang terpasang presisi dan berfungsi baik.", 30, 2),
+                ("Racing Spec", "Kebersihan & Detailing Komponen Balap", "Kebersihan bagian rangka yang terbuka, sela-sela mesin, kaliper, rantai, dan kaki-kaki dari kerak oli maupun kotoran lintasan.", 20, 3),
+                ("Racing Spec", "Mesin", "Suara motor.", 20, 4),
+                # 3. Custom Fest
+                ("Custom Fest", "Kualitas Konstruksi & Pengelasan", "Kematangan dan kehalusan sambungan las rangka (subframe), kekuatan dudukan mesin dan sokbreker, serta kelurusan roda depan-belakang.", 35, 1),
+                ("Custom Fest", "Proporsi & Ergonomi Rancang Bangun", "Keselarasan garis desain tangki handmade (pelat besi/aluminium), bodi fiberglass, model jok (single seater/roti), serta kenyamanan dan keamanan posisi duduk.", 25, 2),
+                ("Custom Fest", "Kreativitas & Finishing Bodi", "Tingkat kesulitan pengerjaan tangan (handcrafted), kualitas pengecatan/airbrush/krom, serta pemilihan ban (classic/dual purpose) dan kaki-kaki.", 25, 3),
+                ("Custom Fest", "Kerapian Kelistrikan & Kelaikan Jalan", "Keberhasilan menyembunyikan kotak aki dan jalur kabel di dalam bodi/bawah jok agar tidak menjuntai, mesin hidup normal tanpa bocor bahan bakar, serta lampu utama dan lampu rem menyala.", 15, 4),
+                # 4. Classic
+                ("Classic", "Keaslian Komponen & Kelengkapan Bodi", "Kelengkapan bodi asli tahun produksinya (sepatbor, tutup aki/boks samping, emblem/stiker bawaan, standar tengah/samping) serta penggunaan suku cadang asli atau NOS/reproduksi yang presisi.", 35, 1),
+                ("Classic", "Kualitas Restorasi & Finishing", "Kualitas pengecatan ulang (repaint) sesuai karakter klasik, hasil poles/krom ulang bagian logam, dan kerapian nat sambungan bodi motor lawas.", 30, 2),
+                ("Classic", "Kondisi & Kebersihan Mesin Lawas", "Tampilan blok mesin bersih (hasil poles/vapour blasting/cat ulang), mesin mudah hidup, serta suara knalpot (baik standar maupun custom klasik) yang tetap sopan di telinga.", 20, 3),
+                ("Classic", "Keserasian Aksesori Era Klasik", "Ketepatan pemilihan dan kerapian pemasangan aksesori pendamping zaman dulu (seperti rak bagasi Vespa, keranjang C70, atau spion bulat/tanduk klasik).", 15, 4),
+            ]
+            ts = now_iso()
+            conn.executemany(
+                "INSERT INTO contest_rubrics (class_name, criterion_name, description, max_score, sort_order, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                [(c, n, d, m, o, ts) for (c, n, d, m, o) in default_rubrics],
             )
 
         ann_count = conn.execute("SELECT COUNT(*) FROM announcements").fetchone()[0]
@@ -588,6 +645,12 @@ class BengkelHandler(BaseHTTPRequestHandler):
             return self.handle_download_inventory_template()
         if path == "/api/sidang":
             return self.handle_list_sidang(query)
+        if path == "/api/contest":
+            return self.handle_list_contest(query)
+        if path == "/api/contest/export":
+            return self.handle_export_contest_xlsx(query)
+        if path == "/api/contest/rubrics":
+            return self.handle_list_contest_rubrics(query)
 
         self.send_json(404, {"error": "Endpoint tidak ditemukan."})
 
@@ -667,6 +730,14 @@ class BengkelHandler(BaseHTTPRequestHandler):
                     return
                 sid = int(path.split("/")[-2])
                 return self.handle_sidang_upload_gdrive(sid)
+            if path == "/api/contest/rubrics":
+                if not self.require_admin():
+                    return
+                return self.handle_create_contest_rubric()
+            if path == "/api/contest/entries":
+                if not self.require_admin():
+                    return
+                return self.handle_create_contest_entry()
 
             self.send_json(404, {"error": "Endpoint tidak ditemukan."})
         except ValueError as exc:
@@ -708,6 +779,21 @@ class BengkelHandler(BaseHTTPRequestHandler):
                     return
                 sid = int(path.split("/")[-2])
                 return self.handle_review_sidang(sid)
+            if path.startswith("/api/contest/rubrics/"):
+                if not self.require_admin():
+                    return
+                rubric_id = int(path.split("/")[-1])
+                return self.handle_update_contest_rubric(rubric_id)
+            if path.startswith("/api/contest/entries/") and path.endswith("/score"):
+                if not self.require_admin():
+                    return
+                entry_id = int(path.split("/")[-2])
+                return self.handle_score_contest_entry(entry_id)
+            if path.startswith("/api/contest/entries/"):
+                if not self.require_admin():
+                    return
+                entry_id = int(path.split("/")[-1])
+                return self.handle_update_contest_entry(entry_id)
 
             self.send_json(404, {"error": "Endpoint tidak ditemukan."})
         except ValueError as exc:
@@ -775,6 +861,14 @@ class BengkelHandler(BaseHTTPRequestHandler):
                         if row["appeal_screenshot_path"]:
                             self.remove_upload_file(row["appeal_screenshot_path"])
                     conn.execute("DELETE FROM sidang_submissions WHERE id = ?", (sid,))
+                return self.send_json(200, {"ok": True})
+            if path.startswith("/api/contest/rubrics/"):
+                rubric_id = int(path.split("/")[-1])
+                return self.handle_delete_contest_rubric(rubric_id)
+            if path.startswith("/api/contest/entries/"):
+                entry_id = int(path.split("/")[-1])
+                with get_db() as conn:
+                    conn.execute("DELETE FROM contest_entries WHERE id = ?", (entry_id,))
                 return self.send_json(200, {"ok": True})
 
             self.send_json(404, {"error": "Endpoint tidak ditemukan."})
@@ -3093,6 +3187,298 @@ class BengkelHandler(BaseHTTPRequestHandler):
         res = dict(row)
         res.pop("extracted_text", None)
         self.send_json(200, res)
+
+    # --- PENILAIAN KONTES ---
+    CONTEST_CLASSES = ("Standar Proper", "Racing Spec", "Custom Fest", "Classic")
+
+    def _normalize_contest_class(self, raw_class: str, allow_all: bool = False) -> str:
+        val = re.sub(r"\s+", " ", (raw_class or "").strip())
+        if allow_all and (not val or val.upper() == "ALL"):
+            return "ALL"
+        for cls in self.CONTEST_CLASSES:
+            if val.lower() == cls.lower():
+                return cls
+        raise ValueError(f"Kelas kontes tidak valid. Pilih: {', '.join(self.CONTEST_CLASSES)}.")
+
+    def _get_rubrics_for_class(self, conn, contest_class: str) -> list[dict]:
+        rows = conn.execute(
+            """
+            SELECT * FROM contest_rubrics
+            WHERE class_name = 'ALL' OR class_name = ?
+            ORDER BY sort_order ASC, id ASC
+            """,
+            (contest_class,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def _recalculate_contest_entries(self, conn) -> None:
+        entries = conn.execute("SELECT * FROM contest_entries").fetchall()
+        for entry in entries:
+            rubrics = self._get_rubrics_for_class(conn, entry["contest_class"])
+            if not rubrics:
+                continue
+            try:
+                scores_map = json.loads(entry["scores_json"] or "{}")
+            except Exception:
+                scores_map = {}
+            if not isinstance(scores_map, dict):
+                scores_map = {}
+            total = 0.0
+            max_total = 0.0
+            for r in rubrics:
+                max_s = float(r["max_score"] or 0)
+                max_total += max_s
+                raw_v = scores_map.get(str(r["id"]))
+                if raw_v is not None and raw_v != "":
+                    val = max(0.0, min(max_s, float(raw_v)))
+                    total += val
+            final_score = round((total / max_total) * 100, 2) if max_total > 0 else 0.0
+            conn.execute(
+                "UPDATE contest_entries SET total_score = ?, max_total_score = ?, final_score = ? WHERE id = ?",
+                (round(total, 2), round(max_total, 2), final_score, entry["id"]),
+            )
+
+    def handle_list_contest(self, query: dict) -> None:
+        class_filter = (query.get("class", [""])[0] or "").strip()
+        search = (query.get("search", [""])[0] or "").strip().lower()
+        with get_db() as conn:
+            rubrics = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT * FROM contest_rubrics ORDER BY sort_order ASC, id ASC"
+                ).fetchall()
+            ]
+            sql = "SELECT * FROM contest_entries WHERE 1=1"
+            params: list = []
+            if class_filter:
+                norm_cls = self._normalize_contest_class(class_filter)
+                sql += " AND contest_class = ?"
+                params.append(norm_cls)
+            if search:
+                sql += " AND (LOWER(participant_no) LIKE ? OR LOWER(participant_name) LIKE ? OR LOWER(vehicle_name) LIKE ?)"
+                like = f"%{search}%"
+                params.extend([like, like, like])
+            sql += " ORDER BY CASE WHEN scored_at IS NOT NULL THEN 0 ELSE 1 END ASC, final_score DESC, total_score DESC, id ASC"
+            entries = []
+            for row in conn.execute(sql, params).fetchall():
+                item = dict(row)
+                try:
+                    item["scores"] = json.loads(item.get("scores_json") or "{}")
+                except Exception:
+                    item["scores"] = {}
+                entries.append(item)
+        self.send_json(200, {"classes": list(self.CONTEST_CLASSES), "rubrics": rubrics, "entries": entries})
+
+    def handle_export_contest_xlsx(self, query: dict) -> None:
+        class_filter = (query.get("class", [""])[0] or "").strip()
+        with get_db() as conn:
+            sql = "SELECT * FROM contest_entries WHERE 1=1"
+            params: list = []
+            norm_cls = ""
+            if class_filter:
+                norm_cls = self._normalize_contest_class(class_filter)
+                sql += " AND contest_class = ?"
+                params.append(norm_cls)
+            sql += " ORDER BY CASE WHEN scored_at IS NOT NULL THEN 0 ELSE 1 END ASC, final_score DESC, total_score DESC, id ASC"
+            entries = conn.execute(sql, params).fetchall()
+            rubrics = [
+                dict(r)
+                for r in conn.execute("SELECT * FROM contest_rubrics ORDER BY sort_order ASC, id ASC").fetchall()
+            ]
+        rows = [[
+            "Peringkat",
+            "No. Peserta",
+            "Nama Peserta / Tim",
+            "Unit / Motor",
+            "Kelas Kontes",
+            "Rincian Nilai",
+            "Skor Akhir",
+            "Status",
+            "Catatan Juri",
+        ]]
+        for idx, e in enumerate(entries, 1):
+            try:
+                scores = json.loads(e["scores_json"] or "{}")
+            except Exception:
+                scores = {}
+            cls_rubrics = [r for r in rubrics if r["class_name"] in ("ALL", e["contest_class"])]
+            detail_parts = []
+            for r in cls_rubrics:
+                rid = str(r["id"])
+                if rid in scores:
+                    detail_parts.append(f"{r['criterion_name']}: {scores[rid]}/{r['max_score']:g}")
+            rows.append([
+                str(idx),
+                e["participant_no"] or "-",
+                e["participant_name"],
+                e["vehicle_name"] or "-",
+                e["contest_class"],
+                " | ".join(detail_parts) if detail_parts else "-",
+                f"{float(e['final_score']):.2f}" if e["scored_at"] else "0.00",
+                "Sudah Dinilai" if e["scored_at"] else "Belum Dinilai",
+                e["judge_notes"] or "-",
+            ])
+        data = self.build_xlsx_bytes(rows)
+        suffix = norm_cls.replace(" ", "_") if norm_cls else "Semua_Kelas"
+        filename = f"Rekap_Penilaian_Kontes_{suffix}.xlsx"
+        self.send_response(200)
+        self.send_header("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+        self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def handle_list_contest_rubrics(self, query: dict) -> None:
+        class_filter = (query.get("class", [""])[0] or "").strip()
+        with get_db() as conn:
+            if class_filter:
+                norm_cls = self._normalize_contest_class(class_filter, allow_all=True)
+                rows = conn.execute(
+                    "SELECT * FROM contest_rubrics WHERE class_name = 'ALL' OR class_name = ? ORDER BY sort_order ASC, id ASC",
+                    (norm_cls,),
+                ).fetchall()
+            else:
+                rows = conn.execute("SELECT * FROM contest_rubrics ORDER BY sort_order ASC, id ASC").fetchall()
+        self.send_json(200, {"rubrics": [dict(r) for r in rows]})
+
+    def handle_create_contest_rubric(self) -> None:
+        data = self.parse_json_body()
+        criterion_name = re.sub(r"\s+", " ", (data.get("criterion_name") or "").strip())
+        if not criterion_name:
+            raise ValueError("Nama kriteria rubrik wajib diisi.")
+        description = (data.get("description") or "").strip()
+        class_name = self._normalize_contest_class(data.get("class_name") or "ALL", allow_all=True)
+        max_score = float(data.get("max_score") or 100)
+        if max_score <= 0:
+            raise ValueError("Skor maksimal harus lebih dari 0.")
+        sort_order = int(data.get("sort_order") or 0)
+        with get_db() as conn:
+            cur = conn.execute(
+                "INSERT INTO contest_rubrics (class_name, criterion_name, description, max_score, sort_order, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (class_name, criterion_name, description, max_score, sort_order, now_iso()),
+            )
+            self._recalculate_contest_entries(conn)
+            row = conn.execute("SELECT * FROM contest_rubrics WHERE id = ?", (cur.lastrowid,)).fetchone()
+        self.send_json(201, dict(row))
+
+    def handle_update_contest_rubric(self, rubric_id: int) -> None:
+        data = self.parse_json_body()
+        criterion_name = re.sub(r"\s+", " ", (data.get("criterion_name") or "").strip())
+        if not criterion_name:
+            raise ValueError("Nama kriteria rubrik wajib diisi.")
+        description = (data.get("description") or "").strip()
+        class_name = self._normalize_contest_class(data.get("class_name") or "ALL", allow_all=True)
+        max_score = float(data.get("max_score") or 100)
+        if max_score <= 0:
+            raise ValueError("Skor maksimal harus lebih dari 0.")
+        sort_order = int(data.get("sort_order") or 0)
+        with get_db() as conn:
+            existing = conn.execute("SELECT id FROM contest_rubrics WHERE id = ?", (rubric_id,)).fetchone()
+            if not existing:
+                return self.send_json(404, {"error": "Kriteria rubrik tidak ditemukan."})
+            conn.execute(
+                "UPDATE contest_rubrics SET class_name = ?, criterion_name = ?, description = ?, max_score = ?, sort_order = ? WHERE id = ?",
+                (class_name, criterion_name, description, max_score, sort_order, rubric_id),
+            )
+            self._recalculate_contest_entries(conn)
+            row = conn.execute("SELECT * FROM contest_rubrics WHERE id = ?", (rubric_id,)).fetchone()
+        self.send_json(200, dict(row))
+
+    def handle_delete_contest_rubric(self, rubric_id: int) -> None:
+        with get_db() as conn:
+            conn.execute("DELETE FROM contest_rubrics WHERE id = ?", (rubric_id,))
+            self._recalculate_contest_entries(conn)
+        self.send_json(200, {"ok": True})
+
+    def handle_create_contest_entry(self) -> None:
+        data = self.parse_json_body()
+        participant_no = (data.get("participant_no") or "").strip()
+        participant_name = re.sub(r"\s+", " ", (data.get("participant_name") or "").strip())
+        vehicle_name = re.sub(r"\s+", " ", (data.get("vehicle_name") or "").strip())
+        contest_class = self._normalize_contest_class(data.get("contest_class") or "")
+        if not participant_name:
+            raise ValueError("Nama peserta / tim wajib diisi.")
+        with get_db() as conn:
+            rubrics = self._get_rubrics_for_class(conn, contest_class)
+            max_total = round(sum(float(r["max_score"] or 0) for r in rubrics), 2)
+            cur = conn.execute(
+                """
+                INSERT INTO contest_entries (
+                    participant_no, participant_name, vehicle_name, contest_class,
+                    scores_json, total_score, max_total_score, final_score, judge_notes, created_at
+                ) VALUES (?, ?, ?, ?, '{}', 0, ?, 0, '', ?)
+                """,
+                (participant_no, participant_name, vehicle_name, contest_class, max_total, now_iso()),
+            )
+            row = conn.execute("SELECT * FROM contest_entries WHERE id = ?", (cur.lastrowid,)).fetchone()
+        item = dict(row)
+        item["scores"] = {}
+        self.send_json(201, item)
+
+    def handle_update_contest_entry(self, entry_id: int) -> None:
+        data = self.parse_json_body()
+        participant_no = (data.get("participant_no") or "").strip()
+        participant_name = re.sub(r"\s+", " ", (data.get("participant_name") or "").strip())
+        vehicle_name = re.sub(r"\s+", " ", (data.get("vehicle_name") or "").strip())
+        contest_class = self._normalize_contest_class(data.get("contest_class") or "")
+        if not participant_name:
+            raise ValueError("Nama peserta / tim wajib diisi.")
+        with get_db() as conn:
+            existing = conn.execute("SELECT id FROM contest_entries WHERE id = ?", (entry_id,)).fetchone()
+            if not existing:
+                return self.send_json(404, {"error": "Peserta kontes tidak ditemukan."})
+            conn.execute(
+                "UPDATE contest_entries SET participant_no = ?, participant_name = ?, vehicle_name = ?, contest_class = ? WHERE id = ?",
+                (participant_no, participant_name, vehicle_name, contest_class, entry_id),
+            )
+            self._recalculate_contest_entries(conn)
+            row = conn.execute("SELECT * FROM contest_entries WHERE id = ?", (entry_id,)).fetchone()
+        item = dict(row)
+        item["scores"] = json.loads(item.get("scores_json") or "{}")
+        self.send_json(200, item)
+
+    def handle_score_contest_entry(self, entry_id: int) -> None:
+        data = self.parse_json_body()
+        judge_notes = (data.get("judge_notes") or "").strip()
+        raw_scores = data.get("scores") or {}
+        with get_db() as conn:
+            entry = conn.execute("SELECT * FROM contest_entries WHERE id = ?", (entry_id,)).fetchone()
+            if not entry:
+                return self.send_json(404, {"error": "Peserta kontes tidak ditemukan."})
+            rubrics = self._get_rubrics_for_class(conn, entry["contest_class"])
+            clean_scores: dict[str, float] = {}
+            if rubrics:
+                total = 0.0
+                max_total = 0.0
+                for r in rubrics:
+                    rid = str(r["id"])
+                    max_s = float(r["max_score"] or 0)
+                    max_total += max_s
+                    val = float(raw_scores.get(rid) or 0)
+                    if val < 0 or val > max_s:
+                        raise ValueError(f"Nilai '{r['criterion_name']}' harus antara 0 dan {max_s:g}.")
+                    clean_scores[rid] = round(val, 2)
+                    total += val
+                final_score = round((total / max_total) * 100, 2) if max_total > 0 else 0.0
+            else:
+                manual = float(data.get("manual_score") or 0)
+                if manual < 0 or manual > 100:
+                    raise ValueError("Skor manual harus antara 0 dan 100.")
+                total = round(manual, 2)
+                max_total = 100.0
+                final_score = round(manual, 2)
+            conn.execute(
+                """
+                UPDATE contest_entries
+                SET scores_json = ?, total_score = ?, max_total_score = ?, final_score = ?, judge_notes = ?, scored_at = ?
+                WHERE id = ?
+                """,
+                (json.dumps(clean_scores), round(total, 2), round(max_total, 2), final_score, judge_notes, now_iso(), entry_id),
+            )
+            row = conn.execute("SELECT * FROM contest_entries WHERE id = ?", (entry_id,)).fetchone()
+        item = dict(row)
+        item["scores"] = clean_scores
+        self.send_json(200, item)
 
 
 if __name__ == "__main__":
