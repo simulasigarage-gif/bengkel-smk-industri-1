@@ -333,6 +333,16 @@ def init_db() -> None:
                 final_score REAL NOT NULL DEFAULT 0,
                 judge_notes TEXT NOT NULL DEFAULT '',
                 scored_at TEXT,
+                juri1_scores_json TEXT NOT NULL DEFAULT '{}',
+                juri1_total_score REAL NOT NULL DEFAULT 0,
+                juri1_final_score REAL NOT NULL DEFAULT 0,
+                juri1_notes TEXT NOT NULL DEFAULT '',
+                juri1_scored_at TEXT,
+                juri2_scores_json TEXT NOT NULL DEFAULT '{}',
+                juri2_total_score REAL NOT NULL DEFAULT 0,
+                juri2_final_score REAL NOT NULL DEFAULT 0,
+                juri2_notes TEXT NOT NULL DEFAULT '',
+                juri2_scored_at TEXT,
                 created_at TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_submissions_assignment ON submissions(assignment_id);
@@ -360,11 +370,34 @@ def init_db() -> None:
             "ALTER TABLE announcements ADD COLUMN gdrive_url TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE sidang_submissions ADD COLUMN gdrive_url TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE contest_rubrics ADD COLUMN description TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE contest_entries ADD COLUMN juri1_scores_json TEXT NOT NULL DEFAULT '{}'",
+            "ALTER TABLE contest_entries ADD COLUMN juri1_total_score REAL NOT NULL DEFAULT 0",
+            "ALTER TABLE contest_entries ADD COLUMN juri1_final_score REAL NOT NULL DEFAULT 0",
+            "ALTER TABLE contest_entries ADD COLUMN juri1_notes TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE contest_entries ADD COLUMN juri1_scored_at TEXT",
+            "ALTER TABLE contest_entries ADD COLUMN juri2_scores_json TEXT NOT NULL DEFAULT '{}'",
+            "ALTER TABLE contest_entries ADD COLUMN juri2_total_score REAL NOT NULL DEFAULT 0",
+            "ALTER TABLE contest_entries ADD COLUMN juri2_final_score REAL NOT NULL DEFAULT 0",
+            "ALTER TABLE contest_entries ADD COLUMN juri2_notes TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE contest_entries ADD COLUMN juri2_scored_at TEXT",
         ]:
             try:
                 conn.execute(alter_sql)
             except sqlite3.OperationalError:
                 pass
+
+        # Backfill legacy single-judge contest scores into juri1
+        conn.execute(
+            """
+            UPDATE contest_entries
+            SET juri1_scores_json = scores_json,
+                juri1_total_score = total_score,
+                juri1_final_score = final_score,
+                juri1_notes = judge_notes,
+                juri1_scored_at = scored_at
+            WHERE scored_at IS NOT NULL AND juri1_scored_at IS NULL AND juri2_scored_at IS NULL
+            """
+        )
 
         existing_admin = conn.execute("SELECT id FROM admins WHERE username = ?", (ADMIN_USERNAME,)).fetchone()
         if not existing_admin:
@@ -3211,31 +3244,81 @@ class BengkelHandler(BaseHTTPRequestHandler):
         ).fetchall()
         return [dict(r) for r in rows]
 
+    def _compute_judge_totals(self, rubrics: list[dict], scores_json: str, fallback_total: float, fallback_final: float) -> tuple[float, float, float]:
+        if not rubrics:
+            return round(float(fallback_total or 0), 2), 100.0, round(float(fallback_final or 0), 2)
+        try:
+            scores_map = json.loads(scores_json or "{}")
+        except Exception:
+            scores_map = {}
+        if not isinstance(scores_map, dict):
+            scores_map = {}
+        total = 0.0
+        max_total = 0.0
+        for r in rubrics:
+            max_s = float(r["max_score"] or 0)
+            max_total += max_s
+            raw_v = scores_map.get(str(r["id"]))
+            if raw_v is not None and raw_v != "":
+                val = max(0.0, min(max_s, float(raw_v)))
+                total += val
+        final_score = round((total / max_total) * 100, 2) if max_total > 0 else 0.0
+        return round(total, 2), round(max_total, 2), final_score
+
+    def _combine_judge_scores(self, j1_at: str | None, j1_total: float, j1_final: float, j2_at: str | None, j2_total: float, j2_final: float) -> tuple[float, float, str | None]:
+        if j1_at and j2_at:
+            return (
+                round((j1_total + j2_total) / 2.0, 2),
+                round((j1_final + j2_final) / 2.0, 2),
+                max(j1_at, j2_at),
+            )
+        if j1_at:
+            return round(j1_total, 2), round(j1_final, 2), j1_at
+        if j2_at:
+            return round(j2_total, 2), round(j2_final, 2), j2_at
+        return 0.0, 0.0, None
+
+    def _serialize_contest_entry(self, row) -> dict:
+        item = dict(row)
+        for src_col, dest_key in (
+            ("scores_json", "scores"),
+            ("juri1_scores_json", "juri1_scores"),
+            ("juri2_scores_json", "juri2_scores"),
+        ):
+            try:
+                item[dest_key] = json.loads(item.get(src_col) or "{}")
+            except Exception:
+                item[dest_key] = {}
+        return item
+
     def _recalculate_contest_entries(self, conn) -> None:
         entries = conn.execute("SELECT * FROM contest_entries").fetchall()
         for entry in entries:
             rubrics = self._get_rubrics_for_class(conn, entry["contest_class"])
-            if not rubrics:
-                continue
-            try:
-                scores_map = json.loads(entry["scores_json"] or "{}")
-            except Exception:
-                scores_map = {}
-            if not isinstance(scores_map, dict):
-                scores_map = {}
-            total = 0.0
-            max_total = 0.0
-            for r in rubrics:
-                max_s = float(r["max_score"] or 0)
-                max_total += max_s
-                raw_v = scores_map.get(str(r["id"]))
-                if raw_v is not None and raw_v != "":
-                    val = max(0.0, min(max_s, float(raw_v)))
-                    total += val
-            final_score = round((total / max_total) * 100, 2) if max_total > 0 else 0.0
+            max_total = round(sum(float(r["max_score"] or 0) for r in rubrics), 2) if rubrics else 100.0
+            j1_total, _, j1_final = self._compute_judge_totals(
+                rubrics, entry["juri1_scores_json"], entry["juri1_total_score"], entry["juri1_final_score"]
+            )
+            j2_total, _, j2_final = self._compute_judge_totals(
+                rubrics, entry["juri2_scores_json"], entry["juri2_total_score"], entry["juri2_final_score"]
+            )
+            if not entry["juri1_scored_at"]:
+                j1_total, j1_final = 0.0, 0.0
+            if not entry["juri2_scored_at"]:
+                j2_total, j2_final = 0.0, 0.0
+            comb_total, comb_final, comb_at = self._combine_judge_scores(
+                entry["juri1_scored_at"], j1_total, j1_final,
+                entry["juri2_scored_at"], j2_total, j2_final,
+            )
             conn.execute(
-                "UPDATE contest_entries SET total_score = ?, max_total_score = ?, final_score = ? WHERE id = ?",
-                (round(total, 2), round(max_total, 2), final_score, entry["id"]),
+                """
+                UPDATE contest_entries
+                SET juri1_total_score = ?, juri1_final_score = ?,
+                    juri2_total_score = ?, juri2_final_score = ?,
+                    total_score = ?, max_total_score = ?, final_score = ?, scored_at = ?
+                WHERE id = ?
+                """,
+                (j1_total, j1_final, j2_total, j2_final, comb_total, max_total, comb_final, comb_at, entry["id"]),
             )
 
     def handle_list_contest(self, query: dict) -> None:
@@ -3259,14 +3342,7 @@ class BengkelHandler(BaseHTTPRequestHandler):
                 like = f"%{search}%"
                 params.extend([like, like, like])
             sql += " ORDER BY CASE WHEN scored_at IS NOT NULL THEN 0 ELSE 1 END ASC, final_score DESC, total_score DESC, id ASC"
-            entries = []
-            for row in conn.execute(sql, params).fetchall():
-                item = dict(row)
-                try:
-                    item["scores"] = json.loads(item.get("scores_json") or "{}")
-                except Exception:
-                    item["scores"] = {}
-                entries.append(item)
+            entries = [self._serialize_contest_entry(row) for row in conn.execute(sql, params).fetchall()]
         self.send_json(200, {"classes": list(self.CONTEST_CLASSES), "rubrics": rubrics, "entries": entries})
 
     def handle_export_contest_xlsx(self, query: dict) -> None:
@@ -3291,32 +3367,56 @@ class BengkelHandler(BaseHTTPRequestHandler):
             "Nama Peserta / Tim",
             "Unit / Motor",
             "Kelas Kontes",
-            "Rincian Nilai",
-            "Skor Akhir",
+            "Skor Juri 1",
+            "Rincian Juri 1",
+            "Catatan Juri 1",
+            "Skor Juri 2",
+            "Rincian Juri 2",
+            "Catatan Juri 2",
+            "Selisih J1 vs J2",
+            "Skor Akhir (Rata-rata)",
             "Status",
-            "Catatan Juri",
         ]]
-        for idx, e in enumerate(entries, 1):
+        def _fmt_detail(cls_rubrics, scores_raw):
             try:
-                scores = json.loads(e["scores_json"] or "{}")
+                sc = json.loads(scores_raw or "{}")
             except Exception:
-                scores = {}
-            cls_rubrics = [r for r in rubrics if r["class_name"] in ("ALL", e["contest_class"])]
-            detail_parts = []
+                sc = {}
+            parts = []
             for r in cls_rubrics:
                 rid = str(r["id"])
-                if rid in scores:
-                    detail_parts.append(f"{r['criterion_name']}: {scores[rid]}/{r['max_score']:g}")
+                if rid in sc:
+                    parts.append(f"{r['criterion_name']}: {sc[rid]}/{r['max_score']:g}")
+            return " | ".join(parts) if parts else "-"
+
+        for idx, e in enumerate(entries, 1):
+            cls_rubrics = [r for r in rubrics if r["class_name"] in ("ALL", e["contest_class"])]
+            j1_str = f"{float(e['juri1_final_score']):.2f}" if e["juri1_scored_at"] else "Belum"
+            j2_str = f"{float(e['juri2_final_score']):.2f}" if e["juri2_scored_at"] else "Belum"
+            if e["juri1_scored_at"] and e["juri2_scored_at"]:
+                diff_str = f"{abs(float(e['juri1_final_score']) - float(e['juri2_final_score'])):.2f}"
+                status_str = "Lengkap (2 Juri)"
+            elif e["juri1_scored_at"] or e["juri2_scored_at"]:
+                diff_str = "-"
+                status_str = "Baru 1 Juri"
+            else:
+                diff_str = "-"
+                status_str = "Belum Dinilai"
             rows.append([
                 str(idx),
                 e["participant_no"] or "-",
                 e["participant_name"],
                 e["vehicle_name"] or "-",
                 e["contest_class"],
-                " | ".join(detail_parts) if detail_parts else "-",
+                j1_str,
+                _fmt_detail(cls_rubrics, e["juri1_scores_json"]),
+                e["juri1_notes"] or "-",
+                j2_str,
+                _fmt_detail(cls_rubrics, e["juri2_scores_json"]),
+                e["juri2_notes"] or "-",
+                diff_str,
                 f"{float(e['final_score']):.2f}" if e["scored_at"] else "0.00",
-                "Sudah Dinilai" if e["scored_at"] else "Belum Dinilai",
-                e["judge_notes"] or "-",
+                status_str,
             ])
         data = self.build_xlsx_bytes(rows)
         suffix = norm_cls.replace(" ", "_") if norm_cls else "Semua_Kelas"
@@ -3411,9 +3511,7 @@ class BengkelHandler(BaseHTTPRequestHandler):
                 (participant_no, participant_name, vehicle_name, contest_class, max_total, now_iso()),
             )
             row = conn.execute("SELECT * FROM contest_entries WHERE id = ?", (cur.lastrowid,)).fetchone()
-        item = dict(row)
-        item["scores"] = {}
-        self.send_json(201, item)
+        self.send_json(201, self._serialize_contest_entry(row))
 
     def handle_update_contest_entry(self, entry_id: int) -> None:
         data = self.parse_json_body()
@@ -3433,12 +3531,13 @@ class BengkelHandler(BaseHTTPRequestHandler):
             )
             self._recalculate_contest_entries(conn)
             row = conn.execute("SELECT * FROM contest_entries WHERE id = ?", (entry_id,)).fetchone()
-        item = dict(row)
-        item["scores"] = json.loads(item.get("scores_json") or "{}")
-        self.send_json(200, item)
+        self.send_json(200, self._serialize_contest_entry(row))
 
     def handle_score_contest_entry(self, entry_id: int) -> None:
         data = self.parse_json_body()
+        judge = (data.get("judge") or "juri1").strip().lower()
+        if judge not in ("juri1", "juri2"):
+            raise ValueError("Pilihan juri harus 'juri1' atau 'juri2'.")
         judge_notes = (data.get("judge_notes") or "").strip()
         raw_scores = data.get("scores") or {}
         with get_db() as conn:
@@ -3467,18 +3566,47 @@ class BengkelHandler(BaseHTTPRequestHandler):
                 total = round(manual, 2)
                 max_total = 100.0
                 final_score = round(manual, 2)
+
+            ts = now_iso()
+            scores_str = json.dumps(clean_scores)
+            if judge == "juri1":
+                j1_at, j1_total, j1_final = ts, round(total, 2), final_score
+                j2_at, j2_total, j2_final = entry["juri2_scored_at"], float(entry["juri2_total_score"] or 0), float(entry["juri2_final_score"] or 0)
+                j1_notes = judge_notes
+                j2_notes = entry["juri2_notes"] or ""
+                conn.execute(
+                    "UPDATE contest_entries SET juri1_scores_json = ?, juri1_total_score = ?, juri1_final_score = ?, juri1_notes = ?, juri1_scored_at = ? WHERE id = ?",
+                    (scores_str, j1_total, j1_final, j1_notes, ts, entry_id),
+                )
+            else:
+                j1_at, j1_total, j1_final = entry["juri1_scored_at"], float(entry["juri1_total_score"] or 0), float(entry["juri1_final_score"] or 0)
+                j2_at, j2_total, j2_final = ts, round(total, 2), final_score
+                j1_notes = entry["juri1_notes"] or ""
+                j2_notes = judge_notes
+                conn.execute(
+                    "UPDATE contest_entries SET juri2_scores_json = ?, juri2_total_score = ?, juri2_final_score = ?, juri2_notes = ?, juri2_scored_at = ? WHERE id = ?",
+                    (scores_str, j2_total, j2_final, j2_notes, ts, entry_id),
+                )
+
+            comb_total, comb_final, comb_at = self._combine_judge_scores(
+                j1_at, j1_total, j1_final, j2_at, j2_total, j2_final
+            )
+            notes_parts = []
+            if j1_at and j1_notes:
+                notes_parts.append(f"Juri 1: {j1_notes}")
+            if j2_at and j2_notes:
+                notes_parts.append(f"Juri 2: {j2_notes}")
+            combined_notes = " | ".join(notes_parts)
             conn.execute(
                 """
                 UPDATE contest_entries
                 SET scores_json = ?, total_score = ?, max_total_score = ?, final_score = ?, judge_notes = ?, scored_at = ?
                 WHERE id = ?
                 """,
-                (json.dumps(clean_scores), round(total, 2), round(max_total, 2), final_score, judge_notes, now_iso(), entry_id),
+                (scores_str, comb_total, round(max_total, 2), comb_final, combined_notes, comb_at, entry_id),
             )
             row = conn.execute("SELECT * FROM contest_entries WHERE id = ?", (entry_id,)).fetchone()
-        item = dict(row)
-        item["scores"] = clean_scores
-        self.send_json(200, item)
+        self.send_json(200, self._serialize_contest_entry(row))
 
 
 if __name__ == "__main__":
