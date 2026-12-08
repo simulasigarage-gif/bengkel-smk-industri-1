@@ -2749,6 +2749,28 @@ function renderContestNotice() {
   }
 }
 
+function formatContestJudgeCell(entry, judgeKey, clsRubrics) {
+  const scoredAt = entry[`${judgeKey}_scored_at`];
+  if (!scoredAt) {
+    return '<span class="badge badge-gray">Belum Dinilai</span>';
+  }
+  const finalScore = Number(entry[`${judgeKey}_final_score`] || 0).toFixed(2);
+  const totalScore = entry[`${judgeKey}_total_score`] || 0;
+  const maxTotal = entry.max_total_score || 0;
+  const scoresMap = entry[`${judgeKey}_scores`] || {};
+  const notes = entry[`${judgeKey}_notes`] || "";
+  const detailParts = clsRubrics
+    .filter((r) => scoresMap[String(r.id)] !== undefined && scoresMap[String(r.id)] !== null)
+    .map((r) => `${escapeHtml(r.criterion_name)}: <strong>${scoresMap[String(r.id)]}</strong>/${r.max_score}`);
+  const detailHtml = detailParts.length
+    ? `<div class="muted" style="font-size:11px;margin-top:3px;line-height:1.35">${detailParts.join(" &bull; ")}</div>`
+    : "";
+  const notesHtml = notes
+    ? `<div class="muted" style="font-size:11px;margin-top:2px;font-style:italic">Catatan: ${escapeHtml(notes)}</div>`
+    : "";
+  return `<strong>${finalScore}</strong>${maxTotal ? ` <span class="muted" style="font-size:11.5px">(${totalScore}/${maxTotal})</span>` : ""}${detailHtml}${notesHtml}`;
+}
+
 function renderContestTable() {
   const tbody = document.getElementById("contestTableBody");
   if (!tbody) return;
@@ -2763,7 +2785,7 @@ function renderContestTable() {
       const rank = idx + 1;
       const rankBadge =
         rank === 1 && entry.scored_at
-          ? '<span class="badge badge-amber">#1</span>'
+          ? '<span class="badge badge-amber">#1 Terbaik</span>'
           : rank === 2 && entry.scored_at
           ? '<span class="badge badge-blue">#2</span>'
           : rank === 3 && entry.scored_at
@@ -2773,30 +2795,49 @@ function renderContestTable() {
       const clsRubrics = state.contestRubrics.filter(
         (r) => r.class_name === "ALL" || r.class_name === entry.contest_class
       );
-      const scoresMap = entry.scores || {};
-      const detailParts = clsRubrics
-        .filter((r) => scoresMap[String(r.id)] !== undefined && scoresMap[String(r.id)] !== null)
-        .map((r) => `${escapeHtml(r.criterion_name)}: <strong>${scoresMap[String(r.id)]}</strong>/${r.max_score}`);
-      const detailHtml = detailParts.length
-        ? `<div class="muted" style="font-size:11.5px;margin-top:3px;line-height:1.4">${detailParts.join(" &bull; ")}</div>`
-        : "";
+      const j1Html = formatContestJudgeCell(entry, "juri1", clsRubrics);
+      const j2Html = formatContestJudgeCell(entry, "juri2", clsRubrics);
 
-      const scoreText = entry.scored_at
-        ? `<strong>${Number(entry.final_score).toFixed(2)}</strong>${entry.max_total_score ? ` <span class="muted" style="font-size:12px">(${entry.total_score}/${entry.max_total_score})</span>` : ""}${detailHtml}`
-        : '<span class="badge badge-gray">Belum Dinilai</span>';
+      let compareHtml = '<span class="badge badge-gray">Belum Dinilai</span>';
+      if (entry.scored_at) {
+        const j1At = entry.juri1_scored_at;
+        const j2At = entry.juri2_scored_at;
+        const j1Val = Number(entry.juri1_final_score || 0);
+        const j2Val = Number(entry.juri2_final_score || 0);
+        let statusNote = "";
+        if (j1At && j2At) {
+          const diff = Math.abs(j1Val - j2Val).toFixed(2);
+          const cmpLabel =
+            j1Val > j2Val
+              ? "Juri 1 lebih tinggi"
+              : j2Val > j1Val
+              ? "Juri 2 lebih tinggi"
+              : "Nilai sama";
+          statusNote = `<div class="muted" style="font-size:11px;margin-top:2px">Rata-rata 2 Juri &bull; Selisih ${diff} (${cmpLabel})</div>`;
+        } else if (j1At) {
+          statusNote = '<div style="margin-top:3px"><span class="badge badge-amber">Menunggu Juri 2</span></div>';
+        } else if (j2At) {
+          statusNote = '<div style="margin-top:3px"><span class="badge badge-amber">Menunggu Juri 1</span></div>';
+        }
+        compareHtml = `<strong style="font-size:15px;color:var(--navy-900)">${Number(entry.final_score).toFixed(2)}</strong>${statusNote}`;
+      }
 
       return `
         <tr>
           <td>${rankBadge}</td>
           <td><strong>${escapeHtml(entry.participant_no || "-")}</strong></td>
-          <td>${escapeHtml(entry.participant_name)}</td>
-          <td>${escapeHtml(entry.vehicle_name || "-")}</td>
+          <td>
+            <strong>${escapeHtml(entry.participant_name)}</strong>
+            ${entry.vehicle_name ? `<div class="muted" style="font-size:12px">${escapeHtml(entry.vehicle_name)}</div>` : ""}
+          </td>
           <td><span class="badge badge-blue">${escapeHtml(entry.contest_class)}</span></td>
-          <td>${scoreText}</td>
-          <td>${escapeHtml(entry.judge_notes || "-")}</td>
+          <td>${j1Html}</td>
+          <td>${j2Html}</td>
+          <td>${compareHtml}</td>
           <td class="admin-only ${state.isAdmin ? "" : "hidden"}">
             <div class="btn-group">
-              <button class="btn btn-sm btn-primary" onclick="openContestScoreModal(${entry.id})">Beri Nilai</button>
+              <button class="btn btn-sm btn-primary" onclick="openContestScoreModal(${entry.id}, 'juri1')">Nilai Juri 1</button>
+              <button class="btn btn-sm btn-amber" onclick="openContestScoreModal(${entry.id}, 'juri2')">Nilai Juri 2</button>
               <button class="btn btn-sm btn-outline" onclick="openContestEntryModal(${entry.id})">Edit</button>
               <button class="btn btn-sm btn-red" onclick="deleteContestEntry(${entry.id})">Hapus</button>
             </div>
@@ -2871,20 +2912,35 @@ async function deleteContestEntry(entryId) {
   }
 }
 
-function openContestScoreModal(entryId) {
+function openContestScoreModal(entryId, judgeKey = "juri1") {
   const entry = state.contestEntries.find((e) => e.id === entryId);
   if (!entry) return;
   document.getElementById("contestScoreEntryId").value = entry.id;
   document.getElementById("contestScoreParticipantInfo").innerHTML =
     `<strong>${escapeHtml(entry.participant_no ? `#${entry.participant_no} - ` : "")}${escapeHtml(entry.participant_name)}</strong> (${escapeHtml(entry.contest_class)})${entry.vehicle_name ? ` — ${escapeHtml(entry.vehicle_name)}` : ""}`;
-  document.getElementById("contestJudgeNotes").value = entry.judge_notes || "";
+  switchContestScoreJudge(judgeKey);
+  openModal("contestScoreModal");
+}
+
+function switchContestScoreJudge(judgeKey) {
+  const entryId = Number(document.getElementById("contestScoreEntryId").value || 0);
+  const entry = state.contestEntries.find((e) => e.id === entryId);
+  if (!entry) return;
+  const activeJudge = judgeKey === "juri2" ? "juri2" : "juri1";
+  document.getElementById("contestScoreJudge").value = activeJudge;
+  document.querySelectorAll("#contestScoreJudgeTabs .subtab").forEach((b) => {
+    b.classList.toggle("active", b.dataset.judge === activeJudge);
+  });
+  const judgeLabel = activeJudge === "juri1" ? "Juri 1" : "Juri 2";
+  document.getElementById("contestJudgeNotesLabel").textContent = `Catatan ${judgeLabel} (opsional)`;
+  document.getElementById("contestJudgeNotes").value = entry[`${activeJudge}_notes`] || "";
 
   const rubrics = state.contestRubrics.filter(
     (r) => r.class_name === "ALL" || r.class_name === entry.contest_class
   );
   const fieldsEl = document.getElementById("contestScoreFields");
   if (rubrics.length) {
-    const scores = entry.scores || {};
+    const scores = entry[`${activeJudge}_scores`] || {};
     fieldsEl.innerHTML = rubrics
       .map((r) => {
         const val = scores[String(r.id)] ?? "";
@@ -2898,21 +2954,24 @@ function openContestScoreModal(entryId) {
       })
       .join("");
   } else {
+    const scoredAt = entry[`${activeJudge}_scored_at`];
+    const manualVal = scoredAt ? entry[`${activeJudge}_final_score`] : "";
     fieldsEl.innerHTML = `
       <div class="form-group">
-        <label>Skor Manual (0 - 100) <span class="muted">(Rubrik belum diatur)</span></label>
-        <input type="number" id="contestManualScore" min="0" max="100" step="0.5" value="${entry.scored_at ? entry.final_score : ""}" required placeholder="0 - 100" />
+        <label>Skor Manual ${judgeLabel} (0 - 100) <span class="muted">(Rubrik belum diatur)</span></label>
+        <input type="number" id="contestManualScore" min="0" max="100" step="0.5" value="${manualVal}" required placeholder="0 - 100" />
       </div>
     `;
   }
-  openModal("contestScoreModal");
 }
 
 async function saveContestScore(event) {
   event.preventDefault();
   const entryId = document.getElementById("contestScoreEntryId").value;
+  const judge = document.getElementById("contestScoreJudge").value || "juri1";
   const rubricInputs = document.querySelectorAll(".contest-rubric-input");
   const payload = {
+    judge,
     judge_notes: document.getElementById("contestJudgeNotes").value.trim(),
     scores: {},
   };
@@ -2929,7 +2988,7 @@ async function saveContestScore(event) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
-    showToast("Nilai kontes berhasil disimpan.");
+    showToast(`Nilai ${judge === "juri1" ? "Juri 1" : "Juri 2"} berhasil disimpan.`);
     closeModal("contestScoreModal");
     await loadContest();
   } catch (err) {
@@ -3046,10 +3105,12 @@ function openContestRecapModal() {
           const clsRubrics = state.contestRubrics.filter(
             (r) => r.class_name === "ALL" || r.class_name === entry.contest_class
           );
-          const scoresMap = entry.scores || {};
-          const detailParts = clsRubrics
-            .filter((r) => scoresMap[String(r.id)] !== undefined && scoresMap[String(r.id)] !== null)
-            .map((r) => `${escapeHtml(r.criterion_name)}: ${scoresMap[String(r.id)]}/${r.max_score}`);
+          const j1Str = formatContestJudgeCell(entry, "juri1", clsRubrics);
+          const j2Str = formatContestJudgeCell(entry, "juri2", clsRubrics);
+          const diffStr =
+            entry.juri1_scored_at && entry.juri2_scored_at
+              ? Math.abs(Number(entry.juri1_final_score || 0) - Number(entry.juri2_final_score || 0)).toFixed(2)
+              : "-";
           const scoreDisplay = entry.scored_at
             ? `<strong>${Number(entry.final_score).toFixed(2)}</strong>`
             : "Belum Dinilai";
@@ -3057,12 +3118,12 @@ function openContestRecapModal() {
             <tr>
               <td style="text-align:center;font-weight:700">#${rank}</td>
               <td>${escapeHtml(entry.participant_no || "-")}</td>
-              <td><strong>${escapeHtml(entry.participant_name)}</strong></td>
-              <td>${escapeHtml(entry.vehicle_name || "-")}</td>
+              <td><strong>${escapeHtml(entry.participant_name)}</strong>${entry.vehicle_name ? `<div class="muted" style="font-size:11.5px">${escapeHtml(entry.vehicle_name)}</div>` : ""}</td>
               <td>${escapeHtml(entry.contest_class)}</td>
-              <td style="font-size:12px">${detailParts.length ? detailParts.join(" • ") : "-"}</td>
+              <td style="font-size:12px">${j1Str}</td>
+              <td style="font-size:12px">${j2Str}</td>
+              <td style="text-align:center">${diffStr}</td>
               <td style="text-align:right">${scoreDisplay}</td>
-              <td>${escapeHtml(entry.judge_notes || "-")}</td>
             </tr>
           `;
         })
@@ -3071,21 +3132,21 @@ function openContestRecapModal() {
 
   document.getElementById("contestRecapCard").innerHTML = `
     <div style="border-bottom:2px solid #0b162c;padding-bottom:10px;margin-bottom:12px">
-      <h3 style="margin:0;color:#0b162c">SMK INDUSTRI NASIONAL 1 — REKAP PENILAIAN KONTES MODIFIKASI</h3>
+      <h3 style="margin:0;color:#0b162c">SMK INDUSTRI NASIONAL 1 — REKAP &amp; KOMPARE PENILAIAN KONTES (JURI 1 vs JURI 2)</h3>
       <p class="muted" style="margin:4px 0 0 0;font-size:13px">${escapeHtml(clsLabel)} &bull; Urutan Tertinggi ke Terendah &bull; Dicetak pada ${escapeHtml(new Date().toLocaleString("id-ID"))}</p>
     </div>
     <div class="table-wrap">
       <table>
         <thead>
           <tr>
-            <th style="width:55px;text-align:center">Rank</th>
+            <th style="width:50px;text-align:center">Rank</th>
             <th>No.</th>
-            <th>Peserta / Tim</th>
-            <th>Unit / Motor</th>
+            <th>Peserta / Tim &amp; Motor</th>
             <th>Kelas</th>
-            <th>Rincian Nilai</th>
+            <th>Nilai Juri 1</th>
+            <th>Nilai Juri 2</th>
+            <th style="text-align:center">Selisih</th>
             <th style="text-align:right">Skor Akhir</th>
-            <th>Catatan Juri</th>
           </tr>
         </thead>
         <tbody>${rowsHtml}</tbody>

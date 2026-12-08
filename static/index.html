@@ -1091,13 +1091,13 @@ tr:last-child td {
           <table>
             <thead>
               <tr>
-                <th style="width:70px">Peringkat</th>
-                <th>No. Peserta</th>
-                <th>Nama Peserta / Tim</th>
-                <th>Unit / Motor</th>
+                <th style="width:65px">Rank</th>
+                <th>No.</th>
+                <th>Peserta / Tim &amp; Motor</th>
                 <th>Kelas Kontes</th>
-                <th>Skor Akhir &amp; Rincian</th>
-                <th>Catatan Juri</th>
+                <th>Penilaian Juri 1</th>
+                <th>Penilaian Juri 2</th>
+                <th>Skor Akhir (Kompare)</th>
                 <th class="admin-only hidden">Aksi</th>
               </tr>
             </thead>
@@ -1991,10 +1991,15 @@ tr:last-child td {
       </div>
       <form id="contestScoreForm" onsubmit="saveContestScore(event)">
         <input type="hidden" id="contestScoreEntryId" />
-        <div id="contestScoreParticipantInfo" class="banner-info" style="margin-bottom:12px"></div>
+        <input type="hidden" id="contestScoreJudge" value="juri1" />
+        <div id="contestScoreParticipantInfo" class="banner-info" style="margin-bottom:10px"></div>
+        <div class="subtabs" id="contestScoreJudgeTabs" style="margin-bottom:12px">
+          <button type="button" class="subtab active" data-judge="juri1" onclick="switchContestScoreJudge('juri1')">Penilaian Juri 1</button>
+          <button type="button" class="subtab" data-judge="juri2" onclick="switchContestScoreJudge('juri2')">Penilaian Juri 2</button>
+        </div>
         <div id="contestScoreFields"></div>
         <div class="form-group" style="margin-top:10px">
-          <label>Catatan Juri (opsional)</label>
+          <label id="contestJudgeNotesLabel">Catatan Juri 1 (opsional)</label>
           <textarea id="contestJudgeNotes" rows="2" placeholder="Komentar atau catatan penilaian juri..."></textarea>
         </div>
         <div class="modal-actions">
@@ -2088,6 +2093,6 @@ tr:last-child td {
     </div>
   </div>
 
-  <script src="/static/app.js?v=20261208d" defer></script>
+  <script src="/static/app.js?v=20261208e" defer></script>
 </body>
 </html>
